@@ -40,6 +40,32 @@ you can install a CPU-only `pytorch` by following the `pytorch` [installation gu
 $ pip install torch --index-url https://download.pytorch.org/whl/cpu
 ```
 
+## Cross-covariance estimation
+
+DCA estimates the lagged covariance, applies a mask, and makes the window covariance positive semidefinite before projection. Choose exactly one option per stage. Options within a stage are mutually exclusive, and choices across stages can be combined.
+
+- **Estimate.** `method="toeplitzify"` (default) averages blocks at the same lag. `method="ML"` estimates a block-Toeplitz covariance by maximum likelihood. For a Kronecker estimate with lag tapering and shrinkage, pass `regularization="kron"` to `.fit()`. This takes precedence over `method`.
+- **Mask.** Set `covariance_mask` in `.fit()` or `.score()`. `"none"` (default for fitting) uses all entries, `"emergence"` keeps only each lag block's diagonal, and `"cross_only"` replaces each nonzero-lag diagonal with the autocovariance predicted from the other features. `"cross_only"` keeps the full lag-zero block.
+- **Eigenvalue flooring.** `spectrum_repair="clip_spectrum"` (default) raises negative and small eigenvalues to `clip_floor` (default `1e-6`). To set the floor from the lag-zero covariance spectrum, pass a function that takes that matrix and returns a positive scalar. `"clip_spectrum_and_toeplitz"` also enforces block-Toeplitz structure. `"offset_spectrum"` adds a uniform diagonal shift when needed.
+
+Use `from dca import estimate_covariance` to estimate a covariance independently of a fit. `estimate_covariance(X, T=10)` uses a full window of 10 bins, equivalent to `DynamicalComponentsAnalysis(T=5)`. The result and a fitted model's `covariance_` both support `.to_dense()` for the exact matrix or `.to_dense(proj)` for the projected covariance. `model.cross_covs` gives direct access to the lag blocks, and `covariance_` also carries the clipping correction when present. The lag-only helper `calc_cross_cov_mats_from_data()` uses a Toeplitz-preserving repair.
+
+## Shuffle correction and folds
+
+For raw predictive information (PI), use `null_correction=None` (default). Mean PI across shuffled datasets estimates finite-sample bias at the fitted projection. To subtract that estimate, choose `"shuffle"` to permute time bins jointly across features or `"feature_shuffle"` to permute each feature independently. Both `.score()` and `.cross_validate()` accept these options and use `n_nulls=100` by default.
+
+`.cross_validate()` fits one projection per training split and returns `train_pi` and `held_out_pi` for each fold. An integer `cv` holds out contiguous time blocks in `mode="continuous"` (default) or whole trials in `mode="trial"`. In continuous mode, each split's selected bins form one series, so lag windows can bridge gaps. Pass `(train_idx, test_idx)` pairs to `cv` for custom splits.
+
+```python
+from dca import DynamicalComponentsAnalysis
+
+# X is an array shaped (time_bins, features).
+model = DynamicalComponentsAnalysis(d=3, T=5, rng_or_seed=0)
+scores = model.cross_validate(X, cv=5, null_correction="shuffle", random_state=0)
+print(scores["train_pi"], scores["held_out_pi"])
+```
+
+See the [tutorial notebook](notebooks/tutorial.ipynb) for runnable examples with continuous and trialized data.
 
 ## Datasets
 The 4 datasets used in the DCA paper can be found in the following locations

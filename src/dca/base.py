@@ -139,7 +139,8 @@ def init_coef(N, d, rng, init):
         if init == "random":
             V_init = rng.normal(0, 1, (N, d))
         elif init == "random_ortho":
-            V_init = scipy.stats.ortho_group.rvs(N, random_state=rng)[:, :d]
+            V_init = (np.ones((1, 1)) if N == 1 else
+                      scipy.stats.ortho_group.rvs(N, random_state=rng)[:, :d])
         elif init == "uniform":
             V_init = np.ones((N, d)) / np.sqrt(N)
             V_init = V_init + rng.normal(0, 1e-3, V_init.shape)
@@ -337,6 +338,8 @@ class SingleProjectionComponentsAnalysis(BaseComponentsAnalysis):
         """
         if n_init is None:
             n_init = self.n_init
+        if n_init < 1:
+            raise ValueError('n_init must be positive.')
         scores = []
         coefs = []
         for ii in range(n_init):
@@ -349,8 +352,10 @@ class SingleProjectionComponentsAnalysis(BaseComponentsAnalysis):
                                                                                      delta_time))
             scores.append(score)
             coefs.append(coef)
-        idx = np.argmax(scores)
-        self.coef_ = coefs[idx]
+        self.coef_ = self._select_projection(coefs, scores)
+
+    def _select_projection(self, coefs, scores):
+        return coefs[np.argmax(scores)]
 
     def fit(self, X, d=None, T=None, n_init=None, *args, **kwargs):
         """Estimate the data statistics and fit the projection matrix.

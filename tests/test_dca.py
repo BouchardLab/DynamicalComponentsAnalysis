@@ -3,7 +3,8 @@ from numpy.testing import assert_allclose
 import pytest
 
 from dca import (DynamicalComponentsAnalysis as DCA,
-                 DynamicalComponentsAnalysisFFT as DCAFFT)
+                 DynamicalComponentsAnalysisFFT as DCAFFT, estimate_covariance)
+from dca.cov_util import calc_cov_from_cross_cov_mats, calc_pi_from_cov, calc_pi_from_data
 from dca.knn import DynamicalComponentsAnalysisKNN as DCAKNN
 from dca.synth_data import gen_lorenz_data
 
@@ -194,3 +195,76 @@ def test_DCA_validation_score(lorenz_dataset):
 
     model.fit_projection(T=3)
     assert_allclose(model.score(), model.score(X))
+
+
+@pytest.mark.parametrize('repair', ['clip_spectrum', 'clip_spectrum_and_toeplitz', 'offset_spectrum'])
+def test_public_covariance_matches_fit(repair):
+    X = np.random.RandomState(7).normal(size=(80, 4))
+    options = {} if repair == 'clip_spectrum' else dict(spectrum_repair=repair)
+    model = DCA(d=2, T=3, n_init=1, clip_floor=1., block_toeplitz=True,
+                rng_or_seed=0, **options).fit(X)
+    estimate = estimate_covariance(X, 6, clip_floor=1., **options)
+    dense = estimate.to_dense()
+    assert_allclose(dense, model.covariance_.to_dense().numpy())
+    assert_allclose(estimate.window(4).to_dense(), dense[:16, :16])
+    if repair == 'clip_spectrum':
+        raw = calc_cov_from_cross_cov_mats(estimate.lag_blocks)
+        values, vectors = np.linalg.eigh(raw)
+        assert estimate.clip_factor.shape[-1] > 0
+        assert_allclose(dense, (vectors * np.maximum(values, 1.)) @ vectors.T, atol=1e-14)
+    else:
+        assert estimate.clip_factor is None
+    projection = np.kron(np.eye(6), model.coef_)
+    projected = projection.T @ dense @ projection
+    assert_allclose(estimate.to_dense(model.coef_), projected, atol=1e-14)
+    expected = calc_pi_from_cov(projected)
+    assert_allclose(model.score(), expected)
+    assert_allclose(calc_pi_from_data(X, 6, model.coef_, clip_floor=1., **options), expected)
+
+
+def test_masks_and_shuffle_score():
+    rng = np.random.RandomState(4)
+    latent = np.cumsum(rng.normal(size=160))
+    X = latent[:, None] + rng.normal(size=(160, 3))
+    model = DCA(d=1, T=2, n_init=1, rng_or_seed=0).fit(X, covariance_mask='emergence')
+    lags = model.cross_covs.numpy()
+    assert_allclose(lags, lags * np.eye(3))
+
+    rng = np.random.RandomState(5)
+    raw = model.score(X, covariance_mask='cross_only')
+    nulls = [model.score(X[rng.permutation(len(X))], covariance_mask='cross_only') for _ in range(3)]
+    assert_allclose(model.score(X, covariance_mask='cross_only', null_correction='shuffle',
+                                n_nulls=3, random_state=5), raw - np.mean(nulls))
+
+
+def test_continuous_fold_scores_match_direct_indexing():
+    X = np.random.RandomState(0).normal(size=(18, 3))
+    train = np.r_[0:4, 14:18]
+    test = np.arange(4, 14)
+    model = DCA(d=1, T=2, n_init=1, rng_or_seed=1)
+    scores = model.cross_validate(X, cv=[(train, test)])
+    model.fit(X[train])
+    assert_allclose(scores['train_pi'], [model.score()])
+    assert_allclose(scores['held_out_pi'], [model.score(X[test])])
+
+
+def test_fold_scores_and_kron_trials(monkeypatch):
+    from dca import cov_util
+
+    X = np.random.RandomState(0).normal(size=(3, 32, 3))
+    original_cv = cov_util.cv_toeplitz
+    window_counts = []
+
+    def track_cv(windows, *args, **kwargs):
+        window_counts.append(len(windows))
+        return original_cv(windows, *args, **kwargs)
+
+    monkeypatch.setattr(cov_util, 'cv_toeplitz', track_cv)
+    model = DCA(d=1, T=2, n_init=2, init_aggregation='projector_mean', rng_or_seed=1)
+    scores = model.cross_validate(X, cv=[([0, 2], [1])], mode='trial',
+                                  regularization='kron', reg_ops={'num_folds': 2},
+                                  null_correction='feature_shuffle', n_nulls=2, random_state=3)
+    assert window_counts == [2 * (32 - 4 + 1)]
+    assert model.coef_ is None
+    assert scores.keys() == {'train_pi', 'held_out_pi'}
+    assert all(values.shape == (1,) and np.isfinite(values).all() for values in scores.values())

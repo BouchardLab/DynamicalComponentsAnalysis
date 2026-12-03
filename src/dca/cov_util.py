@@ -4,6 +4,7 @@ import scipy as sp
 import collections
 import torch
 import functools
+from typing import NamedTuple, Optional, Tuple, Union
 from numpy.lib.stride_tricks import as_strided
 
 from sklearn.utils.extmath import randomized_svd
@@ -73,25 +74,100 @@ def form_lag_matrix(X, T, stride=1, stride_tricks=True, rng=None, writeable=Fals
     return X_with_lags
 
 
-def rectify_spectrum(cov, epsilon=1e-6, logger=None):
-    """Rectify the spectrum of a covariance matrix.
+def _min_eigenvalue(cov):
+    return sp.linalg.eigvalsh(cov, subset_by_index=(0, 0))[0]
 
-    Parameters
-    ----------
-    cov : ndarray
-        Covariance matrix
-    epsilon : float
-        Minimum eigenvalue for the rectified spectrum.
-    verbose : bool
-        Whethere to print when the spectrum needs to be rectified.
-    """
-    eigvals = sp.linalg.eigvalsh(cov)
-    n_neg = np.sum(eigvals <= 0.)
-    if n_neg > 0:
-        cov += (-np.min(eigvals) + epsilon) * np.eye(cov.shape[0])
-        if logger is not None:
-            string = 'Non-PSD matrix, {} of {} eigenvalues were not positive.'
-            logger.info(string.format(n_neg, eigvals.size))
+
+def offset_spectrum(cov, floor=1e-6):
+    """Shift all eigenvalues equally, just enough to bring the smallest up to the floor."""
+    cov.flat[::len(cov) + 1] += max(0., floor - _min_eigenvalue(cov))
+
+
+def _clip_factor(cov, floor):
+    """Return F such that adding F @ F.T raises eigenvalues below the floor to it."""
+    values, vectors = sp.linalg.eigh(cov, subset_by_value=(-np.inf, floor))
+    return vectors * np.sqrt(np.maximum(floor - values, 0.))
+
+
+def clip_spectrum_and_toeplitz(cov, T, N, floor=1e-6):
+    """Find a block-Toeplitz covariance with all eigenvalues at or above the floor."""
+    if _min_eigenvalue(cov) >= floor:
+        return cov
+
+    scale = max(np.linalg.norm(cov), floor)
+    tol = 1e-7 * scale
+    rounding = 10 * np.finfo(float).eps * scale
+    previous, correction = cov, np.zeros_like(cov)
+    iterate, dual = previous, correction
+    age = 0
+    for _ in range(3000):
+        # The second Dykstra correction is orthogonal to the Toeplitz subspace.
+        shifted = iterate - dual
+        # Floor negative and small eigenvalues before imposing Toeplitz structure again.
+        factor = _clip_factor(shifted, floor)
+        updated_correction = factor @ factor.T
+        shifted += updated_correction
+        updated = toeplitzify(shifted, T, N)
+        if (np.linalg.norm(updated - previous) <= tol
+                and np.linalg.norm(updated - shifted) <= tol):
+            deficit = _clip_factor(updated, floor + rounding)
+            if not deficit.shape[1]:
+                return updated
+            # Summing all zero-padded shifts of the PSD deficit preserves Toeplitz
+            # structure and includes the unshifted repair. Stay within the convergence tolerance.
+            lags = calc_cross_cov_mats_from_cov(deficit @ deficit.T, T, N)
+            repair = calc_cov_from_cross_cov_mats(lags * np.arange(T, 0, -1)[:, None, None])
+            if np.linalg.norm(repair) <= tol:
+                return updated + repair
+
+        # Accelerate the dual projected-gradient iteration and restart on overshoot.
+        step = updated_correction - correction
+        if np.vdot(dual - updated_correction, step) > 0:
+            age = 0
+        momentum = age / (age + 3)
+        iterate = updated + momentum * (updated - previous)
+        dual = updated_correction + momentum * step
+        previous, correction = updated, updated_correction
+        age += 1
+    raise RuntimeError('Toeplitz spectrum repair did not converge; try clip_spectrum.')
+
+
+def _mask_covariance(lags, mask, ridge):
+    if mask == 'none':
+        return lags
+    T, N, _ = lags.shape
+    diag = np.arange(N)
+    if mask == 'emergence':
+        return lags * np.eye(N)
+    if mask != 'cross_only':
+        raise ValueError('covariance_mask must be none, emergence, or cross_only.')
+    if not np.isfinite(ridge) or ridge < 0:
+        raise ValueError('cross_only_lambda must be finite and nonnegative.')
+    if T == 1 or N == 1:
+        lags = lags.copy()
+        lags[1:, diag, diag] = 0
+        return lags
+    # Bartlett weighting makes the spectrum of the unregularized sample covariance PSD.
+    weights = 1 - np.arange(T) / T
+    weighted = lags * weights[:, None, None]
+    n_fft = sp.fft.next_fast_len(4 * T)
+    sequence = np.zeros((n_fft, N, N))
+    sequence[:T] = weighted
+    sequence[1 - T:] = weighted[:0:-1].transpose(0, 2, 1)
+    spectrum = np.fft.rfft(sequence, axis=0)
+    eigenvalues, vectors = np.linalg.eigh(spectrum)
+    power = spectrum.diagonal(axis1=1, axis2=2).real
+    # Scale the ridge by mean spectral power. Increase it if the spectrum is indefinite.
+    minimum = np.finfo(float).eps * np.maximum(np.max(abs(eigenvalues), axis=1), 1.) * N
+    penalty = np.maximum(ridge * power.mean(axis=1), minimum - eigenvalues[:, 0])
+    # The Schur complement gives the auto-spectrum predicted by the other features.
+    # The diagonal of one inverse yields all these predictions at each frequency.
+    inverse_diag = np.einsum('fij,fj->fi', abs(vectors) ** 2,
+                             1 / (eigenvalues + penalty[:, None]))
+    shared = np.maximum(power + penalty[:, None] - 1 / inverse_diag, 0.)
+    lags = lags.copy()
+    lags[1:, diag, diag] = np.fft.irfft(shared, n=n_fft, axis=0)[1:T] / weights[1:, None]
+    return lags
 
 
 def toeplitzify(cov, T, N, symmetrize=True):
@@ -114,21 +190,18 @@ def toeplitzify(cov, T, N, symmetrize=True):
     cov_toep : ndarray (T*N, T*N)
         Toeplitzified matrix.
     """
-    cov_toep = np.zeros((T * N, T * N))
-    for delta_t in range(T):
-        to_avg_lower = np.zeros((T - delta_t, N, N))
-        to_avg_upper = np.zeros((T - delta_t, N, N))
-        for i in range(T - delta_t):
-            to_avg_lower[i] = cov[(delta_t + i) * N:(delta_t + i + 1) * N, i * N:(i + 1) * N]
-            to_avg_upper[i] = cov[i * N:(i + 1) * N, (delta_t + i) * N:(delta_t + i + 1) * N]
-        avg_lower = np.mean(to_avg_lower, axis=0)
-        avg_upper = np.mean(to_avg_upper, axis=0)
+    cov_toep = np.empty((T * N, T * N))
+    blocks = cov.reshape(T, N, T, N).transpose(0, 2, 1, 3)
+    result = cov_toep.reshape(T, N, T, N).transpose(0, 2, 1, 3)
+    for lag in range(T):
+        i = np.arange(T - lag)
+        avg_lower = blocks[i + lag, i].mean(axis=0, dtype=float)
+        avg_upper = blocks[i, i + lag].mean(axis=0, dtype=float)
         if symmetrize:
             avg_lower = 0.5 * (avg_lower + avg_upper.T)
             avg_upper = avg_lower.T
-        for i in range(T - delta_t):
-            cov_toep[(delta_t + i) * N:(delta_t + i + 1) * N, i * N:(i + 1) * N] = avg_lower
-            cov_toep[i * N:(i + 1) * N, (delta_t + i) * N:(delta_t + i + 1) * N] = avg_upper
+        result[i + lag, i] = avg_lower
+        result[i, i + lag] = avg_upper
     return cov_toep
 
 
@@ -177,9 +250,12 @@ def calc_chunked_cov(X, T, stride, chunks, cov_est=None, rng=None, stride_tricks
 
 def calc_cross_cov_mats_from_data(X, T, mean=None, chunks=None, stride=1,
                                   rng=None, regularization=None, reg_ops=None,
-                                  stride_tricks=True, logger=None, method='toeplitzify'):
+                                  stride_tricks=True, logger=None, method='toeplitzify', *,
+                                  spectrum_repair='clip_spectrum_and_toeplitz', clip_floor=1e-6):
     """Compute the N-by-N cross-covariance matrix, where N is the data dimensionality,
     for each time lag up to T-1.
+
+    Use :func:`estimate_covariance` to support non-Toeplitz estimates.
 
     Parameters
     ----------
@@ -210,6 +286,11 @@ def calc_cross_cov_mats_from_data(X, T, mean=None, chunks=None, stride=1,
     method : str
         'ML' for EM-based maximum likelihood block toeplitz estimation, 'toeplitzify' for naive
         block averaging.
+    spectrum_repair : {'clip_spectrum_and_toeplitz', 'offset_spectrum'}
+        Repair must preserve block-Toeplitz structure for a result stored as lag blocks.
+    clip_floor : float or callable
+        Positive eigenvalue floor. Pass a function of the lag-zero covariance matrix
+        to set the floor from its spectrum.
 
     Returns
     -------
@@ -217,79 +298,112 @@ def calc_cross_cov_mats_from_data(X, T, mean=None, chunks=None, stride=1,
         Cross-covariance matrices. cross_cov_mats[dt] is the cross-covariance between
         X(t) and X(t+dt), where X(t) is an N-dimensional vector.
     """
-    if reg_ops is None:
-        reg_ops = dict()
-    if chunks is not None and regularization is not None:
-        raise NotImplementedError
+    if spectrum_repair == 'clip_spectrum':
+        raise ValueError('Use estimate_covariance for clip_spectrum, which can produce a non-Toeplitz result.')
+    return estimate_covariance(
+        X, T, mean=mean, chunks=chunks, stride=stride, rng=rng,
+        regularization=regularization, reg_ops=reg_ops, stride_tricks=stride_tricks,
+        method=method, spectrum_repair=spectrum_repair, clip_floor=clip_floor).lag_blocks
 
-    if isinstance(X, list) or X.ndim == 3:
-        for Xi in X:
-            if len(Xi) <= T:
-                raise ValueError('T must be shorter than the length of the shortest ' +
-                                 'timeseries. If you are using the DCA model, 2 * DCA.T must be ' +
-                                 'shorter than the shortest timeseries.')
-        if mean is None:
-            mean = np.concatenate(X).mean(axis=0, keepdims=True)
-        X = [Xi - mean for Xi in X]
-        N = X[0].shape[-1]
-        if chunks is None:
-            cov_est = np.zeros((N * T, N * T))
-            n_samples = 0
-            for Xi in X:
-                X_with_lags = form_lag_matrix(Xi, T, stride=stride, stride_tricks=stride_tricks,
-                                              rng=rng)
-                cov_est += np.dot(X_with_lags.T, X_with_lags)
-                n_samples += len(X_with_lags)
-            cov_est /= (n_samples - 1.)
+
+def estimate_covariance(X, T, *, mean=None, chunks=None, stride=1, rng=None,
+                        regularization=None, reg_ops=None, stride_tricks=True,
+                        method='toeplitzify', kron_params=None, covariance_mask='none',
+                        cross_only_lambda=0.1, spectrum_repair='clip_spectrum',
+                        clip_floor=1e-6):
+    """Estimate the covariance of windows of ``T`` bins from a series or separate trials.
+
+    ``T`` is the full window length (``2 * model.T`` for DCA). With
+    ``regularization='kron'``, pass fitted ``kron_params`` to reuse them. Otherwise
+    the estimator tunes them on ``X``. The covariance mask is applied before
+    spectrum repair. To set ``clip_floor`` from the spectrum of the lag-zero
+    covariance matrix, pass a function that takes that matrix and returns a
+    positive scalar.
+
+    Returns a :class:`CovarianceEstimate`. The default ``'clip_spectrum'`` can
+    yield a non-Toeplitz result. Use ``.to_dense()`` for the full covariance or
+    ``.to_dense(proj)`` to materialize it in a projected space.
+    """
+    reg_ops = {} if reg_ops is None else reg_ops
+    if chunks is not None and regularization is not None:
+        raise ValueError('Kronecker regularization requires unchunked lag windows.')
+
+    trialized = isinstance(X, list) or X.ndim == 3
+    series = X if trialized else [X]
+    if any(len(trial) <= T for trial in series):
+        raise ValueError('T must be shorter than the shortest time series '
+                         '(use 2 * model.T as the window length for DCA).')
+    if mean is None:
+        mean = (np.concatenate(X) if trialized else X).mean(axis=0, keepdims=True)
+    N = series[0].shape[-1]
+    lag_options = dict(stride=stride, stride_tricks=stride_tricks, rng=rng)
+
+    segment_lengths = None
+    if chunks is None and (not trialized or regularization == 'kron'):
+        if trialized:
+            windows = [form_lag_matrix(trial - mean, T, **lag_options) for trial in series]
+            segment_lengths = [len(block) for block in windows]
+            X_with_lags = np.concatenate(windows)
         else:
-            n_samples = 0
-            cov_est = np.zeros((N * T, N * T))
-            for Xi in X:
-                cov_est, ni_samples = calc_chunked_cov(Xi, T, stride, chunks, cov_est=cov_est,
-                                                       stride_tricks=stride_tricks, rng=rng)
-                n_samples += ni_samples
-            cov_est /= (n_samples - 1.)
+            X_with_lags = form_lag_matrix(X - mean, T, **lag_options)
+        cov_est = np.atleast_2d(np.cov(X_with_lags, rowvar=False))
     else:
-        if len(X) <= T:
-            raise ValueError('T must be shorter than the length of the shortest '
-                             'timeseries. If you are using the DCA model, 2 * DCA.T must be '
-                             'shorter than the shortest timeseries.')
-        if mean is None:
-            mean = X.mean(axis=0, keepdims=True)
-        X = X - mean
-        N = X.shape[-1]
-        if chunks is None:
-            X_with_lags = form_lag_matrix(X, T, stride=stride, stride_tricks=stride_tricks,
-                                          rng=rng)
-            cov_est = np.cov(X_with_lags, rowvar=False)
-        else:
-            cov_est, n_samples = calc_chunked_cov(X, T, stride, chunks,
-                                                  stride_tricks=stride_tricks, rng=rng)
-            cov_est /= (n_samples - 1.)
+        # Pool second moments around the common mean without stacking lag windows.
+        cov_est = np.zeros((N * T, N * T))
+        n_samples = 0
+        for trial in series:
+            if chunks is None:
+                windows = form_lag_matrix(trial - mean, T, **lag_options)
+                cov_est += np.dot(windows.T, windows)
+                n_samples += len(windows)
+            else:
+                cov_est, count = calc_chunked_cov(trial - mean, T, chunks=chunks,
+                                                  cov_est=cov_est, **lag_options)
+                n_samples += count
+        cov_est /= n_samples - 1.
 
     if regularization is None:
-        if method == 'toeplitzify':
-            cov_est = toeplitzify(cov_est, T, N)
-        elif method == 'ML':
+        if method == 'ML':
             cov_est = block_toeplitz_covariance(X=None, S_X=cov_est, T=T)
-        else:
+        elif method != 'toeplitzify':
             raise ValueError('`method` should be "toeplitzify" or "ML".')
     elif regularization == 'kron':
-        num_folds = reg_ops.get('num_folds', 5)
-        r_vals = np.arange(1, min(2 * T, N**2 + 1))
-        sigma_vals = np.concatenate([np.linspace(1, 4 * T + 1, 10), [100. * T]])
-        alpha_vals = np.concatenate([[0.], np.logspace(-2, -1, 10)])
-        ll_vals, opt_idx = cv_toeplitz(X_with_lags, T, N, r_vals, sigma_vals, alpha_vals,
-                                       num_folds=num_folds)
-        ri, si, ai = opt_idx
-        cov = np.cov(X_with_lags, rowvar=False)
-        cov_est = toeplitz_reg_taper_shrink(cov, T, N, r_vals[ri], sigma_vals[si], alpha_vals[ai])
+        if kron_params is None:
+            r_vals = np.arange(1, min(2 * T, N**2 + 1))
+            sigma_vals = np.concatenate([np.linspace(1, 4 * T + 1, 10), [100. * T]])
+            alpha_vals = np.concatenate([[0.], np.logspace(-2, -1, 10)])
+            _, (ri, si, ai) = cv_toeplitz(X_with_lags, T, N, r_vals, sigma_vals, alpha_vals,
+                                         num_folds=reg_ops.get('num_folds', 5),
+                                         segment_lengths=segment_lengths)
+            kron_params = (r_vals[ri], sigma_vals[si], alpha_vals[ai])
+        cov_est = toeplitz_reg_taper_shrink(cov_est, T, N, *kron_params)
     else:
-        raise ValueError
+        raise ValueError('regularization must be None or kron.')
 
-    rectify_spectrum(cov_est, logger=logger)
-    cross_cov_mats = calc_cross_cov_mats_from_cov(cov_est, T, N)
-    return cross_cov_mats
+    # Extracting lag blocks already performs the block-Toeplitz averaging.
+    lags = calc_cross_cov_mats_from_cov(cov_est, T, N)
+    floor = clip_floor(lags[0]) if callable(clip_floor) else clip_floor
+    if not np.isfinite(floor) or floor <= 0:
+        raise ValueError('clip_floor must be finite and positive.')
+    lags = _mask_covariance(lags, covariance_mask, cross_only_lambda)
+    cov_est = calc_cov_from_cross_cov_mats(lags)
+    # The estimate can have negative eigenvalues. Enforce a positive eigenvalue floor
+    # to make the full window covariance positive semidefinite before projection.
+    factor = None
+    if spectrum_repair == 'clip_spectrum':
+        clipped = _clip_factor(cov_est, floor)
+        if clipped.shape[1]:
+            factor = clipped.reshape(T, N, -1)
+    elif spectrum_repair == 'offset_spectrum':
+        offset_spectrum(cov_est, floor)
+        lags[0] = cov_est[:N, :N]
+    elif spectrum_repair == 'clip_spectrum_and_toeplitz':
+        repaired = clip_spectrum_and_toeplitz(cov_est, T, N, floor)
+        if repaired is not cov_est:
+            lags = repaired[:, :N].reshape(T, N, N).copy()
+    else:
+        raise ValueError('Unknown spectrum_repair: {!r}'.format(spectrum_repair))
+    return CovarianceEstimate(lags, factor, kron_params)
 
 
 def calc_cross_cov_mats_from_cov(cov, T, N):
@@ -303,41 +417,29 @@ def calc_cross_cov_mats_from_cov(cov, T, N):
         Numbner of spatial dimensions.
     T: int
         Number of time-lags.
-    cov : np.ndarray, shape (N*T, N*T)
+    cov : ndarray or torch.Tensor, shape (N*T, N*T)
         Spatiotemporal covariance matrix.
     Returns
     -------
-    cross_cov_mats : np.ndarray, shape (T, N, N)
-        Cross-covariance matrices.
+    cross_cov_mats : ndarray or torch.Tensor, shape (T, N, N)
+        Cross-covariance matrices. Floating-point tensors keep their dtype and device.
     """
 
-    use_torch = isinstance(cov, torch.Tensor)
-
-    if use_torch:
-        cross_cov_mats = torch.zeros((T, N, N))
+    if isinstance(cov, torch.Tensor):
+        dtype = cov.dtype if cov.is_floating_point() or cov.is_complex() else torch.get_default_dtype()
+        cross_cov_mats = cov.new_empty((T, N, N), dtype=dtype)
+        time = torch.arange(T, device=cov.device)
     else:
-        cross_cov_mats = np.zeros((T, N, N))
+        dtype = float
+        cross_cov_mats = np.empty((T, N, N), dtype=dtype)
+        time = np.arange(T)
 
-    for delta_t in range(T):
-        if use_torch:
-            to_avg_lower = torch.zeros((T - delta_t, N, N))
-            to_avg_upper = torch.zeros((T - delta_t, N, N))
-        else:
-            to_avg_lower = np.zeros((T - delta_t, N, N))
-            to_avg_upper = np.zeros((T - delta_t, N, N))
-
-        for i in range(T - delta_t):
-            to_avg_lower[i, :, :] = cov[(delta_t + i) * N:(delta_t + i + 1) * N, i * N:(i + 1) * N]
-            to_avg_upper[i, :, :] = cov[i * N:(i + 1) * N, (delta_t + i) * N:(delta_t + i + 1) * N]
-
-        avg_lower = to_avg_lower.mean(axis=0)
-        avg_upper = to_avg_upper.mean(axis=0)
-
-        if use_torch:
-            cross_cov_mats[delta_t, :, :] = 0.5 * (avg_lower + avg_upper.t())
-        else:
-            cross_cov_mats[delta_t, :, :] = 0.5 * (avg_lower + avg_upper.T)
-
+    blocks = cov.reshape(T, N, T, N).swapaxes(1, 2)
+    for lag in range(T):
+        i = time[:T - lag]
+        lower = blocks[i + lag, i].mean(axis=0, dtype=dtype)
+        upper = blocks[i, i + lag].mean(axis=0, dtype=dtype)
+        cross_cov_mats[lag] = 0.5 * (lower + upper.T)
     return cross_cov_mats
 
 
@@ -347,45 +449,32 @@ def calc_cov_from_cross_cov_mats(cross_cov_mats):
 
     Parameters
     ----------
-    cross_cov_mats : np.ndarray, shape (T, N, N)
+    cross_cov_mats : ndarray or torch.Tensor, shape (T, N, N)
         Cross-covariance matrices: cross_cov_mats[dt] is the
         cross-covariance between X(t) and X(t+dt), where each
         of X(t) and X(t+dt) is a N-dimensional vector.
 
     Returns
     -------
-    cov : np.ndarray, shape (N*T, N*T)
+    cov : ndarray or torch.Tensor, shape (N*T, N*T)
         Big covariance matrix, stationary in time by construction.
     """
 
-    N = cross_cov_mats.shape[1]
-    T = len(cross_cov_mats)
-    use_torch = isinstance(cross_cov_mats, torch.Tensor)
-
-    cross_cov_mats_repeated = []
-    for i in range(T):
-        for j in range(T):
-            if i > j:
-                cross_cov_mats_repeated.append(cross_cov_mats[abs(i - j)])
-            else:
-                if use_torch:
-                    cross_cov_mats_repeated.append(cross_cov_mats[abs(i - j)].t())
-                else:
-                    cross_cov_mats_repeated.append(cross_cov_mats[abs(i - j)].T)
-
-    if use_torch:
-        cov_tensor = torch.reshape(torch.stack(cross_cov_mats_repeated), (T, T, N, N))
-        cov = torch.cat([torch.cat([cov_ii_jj for cov_ii_jj in cov_ii], dim=1)
-                         for cov_ii in cov_tensor])
+    T, N, _ = cross_cov_mats.shape
+    zero = cross_cov_mats[:1].swapaxes(-1, -2)
+    positive = cross_cov_mats[1:]
+    if isinstance(cross_cov_mats, torch.Tensor):
+        time = torch.arange(T, device=cross_cov_mats.device)
+        lags = torch.cat((zero, positive, positive.flip((0,)).swapaxes(-1, -2)))
     else:
-        cov_tensor = np.reshape(np.stack(cross_cov_mats_repeated), (T, T, N, N))
-        cov = np.concatenate([np.concatenate([cov_ii_jj for cov_ii_jj in cov_ii], axis=1)
-                              for cov_ii in cov_tensor])
+        time = np.arange(T)
+        lags = np.concatenate((zero, positive, positive[::-1].swapaxes(-1, -2)))
+    blocks = lags[time[:, None] - time[None, :]]
+    return blocks.swapaxes(1, 2).reshape(T * N, T * N)
 
-    return cov
 
-
-def calc_pi_from_data(X, T, proj=None, stride=1, rng=None):
+def calc_pi_from_data(X, T, proj=None, stride=1, rng=None, *,
+                      spectrum_repair='clip_spectrum', clip_floor=1e-6):
     """Calculates the Gaussian Predictive Information between variables
     {1,...,T_pi} and {T_pi+1,...,2*T_pi}..
 
@@ -406,6 +495,11 @@ def calc_pi_from_data(X, T, proj=None, stride=1, rng=None):
         greater than 0 and less than 1 will random subselect samples.
     rng : NumPy random state
         Only used if `stride` is a float.
+    spectrum_repair : {'clip_spectrum', 'clip_spectrum_and_toeplitz', 'offset_spectrum'}
+        Repair applied to the full window covariance before projection.
+    clip_floor : float or callable
+        Positive eigenvalue floor. Pass a function of the lag-zero covariance matrix
+        to set the floor from its spectrum.
 
     Returns
     -------
@@ -416,12 +510,12 @@ def calc_pi_from_data(X, T, proj=None, stride=1, rng=None):
         raise ValueError('T must be even (This T sets the joint window length,'
                          ' not the past or future length')
 
-    ccms = calc_cross_cov_mats_from_data(X, T, stride=stride, rng=rng)
+    estimate = estimate_covariance(X, T, stride=stride, rng=rng,
+                                   spectrum_repair=spectrum_repair, clip_floor=clip_floor)
+    return estimate.predictive_information(proj)
 
-    return calc_pi_from_cross_cov_mats(ccms, proj=proj)
 
-
-def calc_pi_from_cov(cov_2_T_pi):
+def calc_pi_from_cov(cov_2_T_pi, *, equal_marginals=False):
     """Calculates the Gaussian Predictive Information between variables
     {1,...,T_pi} and {T_pi+1,...,2*T_pi} with covariance matrix cov_2_T_pi.
 
@@ -429,6 +523,8 @@ def calc_pi_from_cov(cov_2_T_pi):
     ----------
     cov_2_T_pi : np.ndarray, shape (2*T_pi, 2*T_pi)
         Covariance matrix.
+    equal_marginals : bool
+        Reuse the past log determinant when the past and future covariances are equal.
 
     Returns
     -------
@@ -441,18 +537,10 @@ def calc_pi_from_cov(cov_2_T_pi):
 
     T_pi = cov_2_T_pi.shape[0] // 2
 
-    use_torch = isinstance(cov_2_T_pi, torch.Tensor)
-
-    cov_T_pi = cov_2_T_pi[:T_pi, :T_pi]
-    if use_torch:
-        logdet_T_pi = torch.slogdet(cov_T_pi)[1]
-        logdet_2T_pi = torch.slogdet(cov_2_T_pi)[1]
-    else:
-        logdet_T_pi = np.linalg.slogdet(cov_T_pi)[1]
-        logdet_2T_pi = np.linalg.slogdet(cov_2_T_pi)[1]
-
-    PI = logdet_T_pi - .5 * logdet_2T_pi
-    return PI
+    slogdet = torch.slogdet if isinstance(cov_2_T_pi, torch.Tensor) else np.linalg.slogdet
+    past = slogdet(cov_2_T_pi[:T_pi, :T_pi])[1]
+    future = past if equal_marginals else slogdet(cov_2_T_pi[T_pi:, T_pi:])[1]
+    return .5 * (past + future - slogdet(cov_2_T_pi)[1])
 
 
 def project_cross_cov_mats(cross_cov_mats, proj):
@@ -460,45 +548,27 @@ def project_cross_cov_mats(cross_cov_mats, proj):
 
     Parameters
     ----------
-    cross_cov_mats : np.ndarray, shape (T, N, N)
+    cross_cov_mats : ndarray or torch.Tensor, shape (T, N, N)
         Cross-covariance matrices: cross_cov_mats[dt] is the
         cross-covariance between X(t) and X(t+dt), where each
         of X(t) and X(t+dt) is a N-dimensional vector.
-    proj: np.ndarray, shape (N, d), optional
-        If provided, the N-dimensional data are projected onto a d-dimensional
-        basis given by the columns of proj. Then, the mutual information is
-        computed for this d-dimensional timeseries.
+    proj : ndarray or torch.Tensor, shape (N, d)
+        Columns of the projection basis.
 
     Returns
     -------
-    cross_cov_mats_proj : ndarray, shape (T, d, d)
-        Projected cross covariances matrices.
+    cross_cov_mats_proj : ndarray or torch.Tensor, shape (T, d, d)
+        Projected cross-covariance matrices.
     """
+    if isinstance(cross_cov_mats, (list, tuple)):
+        stack = torch.stack if isinstance(cross_cov_mats[0], torch.Tensor) else np.stack
+        cross_cov_mats = stack(cross_cov_mats)
+
     if isinstance(cross_cov_mats, torch.Tensor):
-        use_torch = True
-    elif isinstance(cross_cov_mats[0], torch.Tensor):
-        cross_cov_mats = torch.stack(cross_cov_mats)
-        use_torch = True
+        proj = torch.as_tensor(proj, device=cross_cov_mats.device, dtype=cross_cov_mats.dtype)
     else:
-        use_torch = False
-
-    if use_torch and isinstance(proj, np.ndarray):
-        proj = torch.tensor(proj, device=cross_cov_mats.device, dtype=cross_cov_mats.dtype)
-
-    T = cross_cov_mats.shape[0] // 2
-    if use_torch:
-        cross_cov_mats_proj = torch.matmul(proj.t().unsqueeze(0),
-                                           torch.matmul(cross_cov_mats,
-                                                        proj.unsqueeze(0)))
-    else:
-        cross_cov_mats_proj = []
-        for i in range(2 * T):
-            cross_cov = cross_cov_mats[i]
-            cross_cov_proj = np.dot(proj.T, np.dot(cross_cov, proj))
-            cross_cov_mats_proj.append(cross_cov_proj)
-        cross_cov_mats_proj = np.stack(cross_cov_mats_proj)
-
-    return cross_cov_mats_proj
+        proj = np.asarray(proj)
+    return proj.T @ (cross_cov_mats @ proj)
 
 
 def calc_pi_from_cross_cov_mats(cross_cov_mats, proj=None):
@@ -532,7 +602,7 @@ def calc_pi_from_cross_cov_mats(cross_cov_mats, proj=None):
         cross_cov_mats_proj = cross_cov_mats
 
     cov_2_T_pi = calc_cov_from_cross_cov_mats(cross_cov_mats_proj)
-    PI = calc_pi_from_cov(cov_2_T_pi)
+    PI = calc_pi_from_cov(cov_2_T_pi, equal_marginals=True)
 
     return PI
 
@@ -656,6 +726,56 @@ def calc_pi_from_cross_cov_mats_block_toeplitz(cross_cov_mats, proj=None):
     return sum(logdets[:T // 2]) - 0.5 * sum(logdets)
 
 
+class CovarianceEstimate(NamedTuple):
+    """Lag blocks plus an optional correction of the form ``F @ F.T``.
+
+    ``lag_blocks`` has shape ``(T, N, N)``. ``clip_factor``, when present,
+    has shape ``(T, N, rank)`` and is flattened over time and features to form
+    ``F``. ``kron_params`` stores the fitted ``(rank, taper, shrinkage)`` settings.
+    """
+
+    lag_blocks: Union[np.ndarray, torch.Tensor]
+    clip_factor: Optional[Union[np.ndarray, torch.Tensor]] = None
+    kron_params: Optional[Tuple[int, float, float]] = None
+
+    def window(self, T):
+        """Restrict the estimate to the leading ``T`` time bins."""
+        if not 1 <= T <= len(self.lag_blocks):
+            raise ValueError('T must be between 1 and the estimated window length.')
+        factor = None if self.clip_factor is None else self.clip_factor[:T]
+        return CovarianceEstimate(self.lag_blocks[:T], factor, self.kron_params)
+
+    def _projection(self, proj):
+        if proj is None:
+            return None
+        if isinstance(self.lag_blocks, torch.Tensor):
+            return torch.as_tensor(proj, device=self.lag_blocks.device, dtype=self.lag_blocks.dtype)
+        return np.asarray(proj)
+
+    def to_dense(self, proj=None):
+        """Materialize the exact covariance, optionally after feature projection."""
+        proj = self._projection(proj)
+        lags = self.lag_blocks
+        if proj is not None:
+            lags = proj.T @ lags @ proj
+        cov = calc_cov_from_cross_cov_mats(lags)
+        if self.clip_factor is None:
+            return cov
+        factor = self.clip_factor if proj is None else proj.T @ self.clip_factor
+        factor = factor.reshape(cov.shape[0], -1)
+        return cov + factor @ factor.T
+
+    def predictive_information(self, proj=None, *, block_toeplitz=False):
+        """Compute Gaussian predictive information between the two window halves."""
+        if len(self.lag_blocks) % 2:
+            raise ValueError('Predictive information requires an even window length.')
+        if self.clip_factor is not None:
+            return calc_pi_from_cov(self.to_dense(proj))
+        pi = (calc_pi_from_cross_cov_mats_block_toeplitz if block_toeplitz
+              else calc_pi_from_cross_cov_mats)
+        return pi(self.lag_blocks, self._projection(proj))
+
+
 def extract_diag_blocks(cov, Q):
     """Extract the diagonal blocks from a matrix.
 
@@ -729,7 +849,9 @@ def block_toeplitz_covariance(X, S_X, T, max_iter=100, tol=1e-6):
     else:
         P = S_X.shape[0] // N
 
-    rectify_spectrum(S_X)
+    factor = _clip_factor(S_X, 1e-6)
+    if factor.shape[1]:
+        S_X = S_X + factor @ factor.T
     Q = 4 * N
     NP = N * P
     QP = Q * P
@@ -849,6 +971,8 @@ def toeplitz_reg(cov, T, N, r):
     R_C = pv_rearrange(cov, T, N)
     P = build_P(T)
     to_svd = P.dot(R_C)
+    if r == min(to_svd.shape):
+        return pv_rearrange_inv(P.T.dot(to_svd), T, N)
     U, s, Vt = randomized_svd(to_svd, n_components=r + 1, n_iter=40, random_state=42)
     trunc_svd = U[:, :-1].dot(np.diag(s[:-1] - s[-1])).dot(Vt[:-1, :])
     cov_reg = pv_rearrange_inv(P.T.dot(trunc_svd), T, N)
@@ -871,8 +995,12 @@ def toeplitz_reg_taper_shrink(cov, T, N, r, sigma, alpha):
 
 
 def gaussian_log_likelihood(cov, sample_cov, num_samples):
-    to_trace = np.linalg.solve(cov, sample_cov)
-    log_det_cov = np.linalg.slogdet(cov)[1]
+    try:
+        factor = sp.linalg.cho_factor(cov)
+    except np.linalg.LinAlgError:
+        return -np.inf
+    to_trace = sp.linalg.cho_solve(factor, sample_cov)
+    log_det_cov = 2 * np.log(factor[0].diagonal()).sum()
     d = cov.shape[1]
     log_likelihood = -0.5 * num_samples * (d * np.log(2. * np.pi) +
                                            log_det_cov + np.trace(to_trace))
@@ -888,23 +1016,31 @@ def taper_cov(cov, T, N, sigma):
     return result
 
 
-def cv_toeplitz(X_with_lags, T, N, r_vals, sigma_vals, alpha_vals, num_folds=10, verbose=False):
-    fold_size = int(np.floor(len(X_with_lags) / num_folds))
+def cv_toeplitz(X_with_lags, T, N, r_vals, sigma_vals, alpha_vals, num_folds=10, verbose=False,
+                *, segment_lengths=None):
+    if not 2 <= num_folds <= len(X_with_lags) // 2:
+        raise ValueError('Kronecker CV needs at least two folds of two lag windows each.')
     P = build_P(T)
     ll_vals = np.zeros((num_folds, len(r_vals), len(sigma_vals), len(alpha_vals)))
+    if segment_lengths is None:
+        segment_lengths = [len(X_with_lags)]
+    boundaries = np.r_[0, np.cumsum(segment_lengths)]
 
-    for cv_iter in range(num_folds):
+    for cv_iter, test in enumerate(np.array_split(np.arange(len(X_with_lags)), num_folds)):
         if verbose:
             print("fold =", cv_iter + 1)
 
-        X_train = np.concatenate((X_with_lags[:cv_iter * fold_size],
-                                  X_with_lags[(cv_iter + 1) * fold_size:]), axis=0)
-        X_test = X_with_lags[cv_iter * fold_size:(cv_iter + 1) * fold_size]
+        # Neighboring lag windows may share observations with the held-out windows.
+        left, right = np.searchsorted(boundaries, test[[0, -1]], side='right')
+        start = max(boundaries[left - 1], test[0] - T + 1)
+        stop = min(boundaries[right], test[-1] + T)
+        X_train = np.concatenate((X_with_lags[:start], X_with_lags[stop:]), axis=0)
+        if len(X_train) < 2:
+            raise ValueError('Too few training lag windows for Kronecker CV.')
+        X_test = X_with_lags[test]
         num_samples = len(X_test)
-        cov_train, cov_test = np.cov(X_train.T), np.cov(X_test.T)
-        cov_train, cov_test = toeplitzify(cov_train, T, N), toeplitzify(cov_test, T, N)
-        rectify_spectrum(cov_train)
-        rectify_spectrum(cov_test)
+        cov_train = np.atleast_2d(np.cov(X_train.T))
+        cov_test = np.atleast_2d(np.cov(X_test.T))
 
         R_C = pv_rearrange(cov_train, T, N)
         to_svd = P.dot(R_C)
@@ -928,5 +1064,8 @@ def cv_toeplitz(X_with_lags, T, N, r_vals, sigma_vals, alpha_vals, num_folds=10,
                     ll = gaussian_log_likelihood(cov_kron_taper_shrunk, cov_test, num_samples)
                     ll_vals[cv_iter, r_idx, sigma_idx, alpha_idx] = ll
 
-    opt_idx = np.unravel_index(ll_vals.mean(axis=0).argmax(), ll_vals.shape[1:])
+    mean_ll = ll_vals.mean(axis=0)
+    if not np.isfinite(mean_ll).any():
+        raise ValueError('No positive-definite Kronecker covariance candidate across folds.')
+    opt_idx = np.unravel_index(mean_ll.argmax(), mean_ll.shape)
     return ll_vals, opt_idx

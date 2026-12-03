@@ -34,7 +34,9 @@ def test_T_too_large():
     """
     X = np.random.randn(100, 5)
     T = 99
-    calc_cross_cov_mats_from_data(X, T)
+    # There are only two lag windows at this boundary; exercise the length check
+    # without asking the iterative repair to solve a nearly singular projection.
+    calc_cross_cov_mats_from_data(X, T, spectrum_repair='offset_spectrum')
     T = 100
     with pytest.raises(ValueError):
         calc_cross_cov_mats_from_data(X, T)
@@ -50,6 +52,21 @@ def test_cross_cov_round_trip():
     cov = calc_cov_from_cross_cov_mats(ccms)
     ccms2 = calc_cross_cov_mats_from_cov(cov, T, N)
     assert_allclose(ccms, ccms2)
+
+
+@pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason='CUDA unavailable'))])
+def test_extract_lag_blocks_preserves_tensor_dtype_and_device(device):
+    T, N = 5, 3
+    cov = np.random.RandomState(0).normal(size=(T * N, T * N)).T
+    expected = toeplitzify(cov, T, N)[:, :N].reshape(T, N, N)
+    assert_allclose(calc_cross_cov_mats_from_cov(cov, T, N), expected)
+
+    tensor = torch.tensor(cov, dtype=torch.float64, device=device, requires_grad=True)
+    lags = calc_cross_cov_mats_from_cov(tensor, T, N)
+    torch.testing.assert_close(lags, tensor.new_tensor(expected))
+    lags.sum().backward()
+    assert tensor.grad is not None and torch.isfinite(tensor.grad).all()
 
 
 def test_cross_cov_mats_from_data_chunks_2d():
@@ -162,11 +179,32 @@ def test_projected_cov_calc(lorenz_dataset):
     assert_allclose(tcov.numpy(), cov2)
 
 
+def test_projection_keeps_odd_number_of_lags():
+    rng = np.random.RandomState(0)
+    lags, proj = rng.normal(size=(5, 3, 3)), rng.normal(size=(3, 2))
+    expected = np.stack([proj.T @ lag @ proj for lag in lags])
+    assert_allclose(project_cross_cov_mats(lags, proj), expected)
+    tensor_lags = torch.tensor(lags)
+    torch.testing.assert_close(project_cross_cov_mats(tensor_lags, proj), tensor_lags.new_tensor(expected))
+
+
 def test_regularize_cov(lorenz_dataset):
     _, _, X, _, _ = lorenz_dataset
     X = X[:, :3]
     calc_cross_cov_mats_from_data(X, 5, regularization='kron',
                                   reg_ops={'num_folds': 3})
+
+
+def test_toeplitz_spectrum_repair():
+    from dca.cov_util import clip_spectrum_and_toeplitz, offset_spectrum
+
+    cov = np.array([[1., 2.], [2., 1.]])
+    floor = 0.1
+    repaired = clip_spectrum_and_toeplitz(cov, 2, 1, floor)
+    assert_allclose(repaired, [[1.55, 1.45], [1.45, 1.55]], atol=1e-7)
+    assert np.linalg.eigvalsh(repaired)[0] >= floor
+    offset_spectrum(cov, floor)
+    assert_allclose(cov, [[2.1, 2.], [2., 2.1]])
 
 
 def test_stride_pi(lorenz_dataset):

@@ -44,6 +44,11 @@ def form_lag_matrix(X, T, stride=1, stride_tricks=True, rng=None, writeable=Fals
     X_with_lags : ndarray (n_lagged_time, N * T)
         Timeseries with lags.
     """
+    return _form_lag_matrix(X, T, stride, stride_tricks, rng, writeable)
+
+
+def _form_lag_matrix(X, T, stride=1, stride_tricks=True, rng=None, writeable=False,
+                     *, return_starts=False):
     if not isinstance(stride, int) or stride < 1:
         if not isinstance(stride, float) or stride <= 0. or stride >= 1.:
             raise ValueError('stride should be an int and greater than or equal to 1 or a float ' +
@@ -70,6 +75,9 @@ def form_lag_matrix(X, T, stride=1, stride_tricks=True, rng=None, writeable=Fals
         idxs = np.sort(rng.choice(n_lagged_samples, size=int(np.ceil(n_lagged_samples * frac)),
                                   replace=False))
         X_with_lags = X_with_lags[idxs]
+    if return_starts:
+        starts = idxs if frac is not None else np.arange(n_lagged_samples) * stride
+        return X_with_lags, starts
 
     return X_with_lags
 
@@ -313,9 +321,13 @@ def estimate_covariance(X, T, *, mean=None, chunks=None, stride=1, rng=None,
                         clip_floor=1e-6):
     """Estimate the covariance of windows of ``T`` bins from a series or separate trials.
 
+    Center all time bins using ``mean``, or the pooled feature mean if omitted,
+    before forming lag windows.
+
     ``T`` is the full window length (``2 * model.T`` for DCA). With
     ``regularization='kron'``, pass fitted ``kron_params`` to reuse them. Otherwise
-    the estimator tunes them on ``X``. The covariance mask is applied before
+    the estimator tunes them on ``X``, centering each fold at its training mean
+    unless ``mean`` was supplied. The covariance mask is applied before
     spectrum repair. To set ``clip_floor`` from the spectrum of the lag-zero
     covariance matrix, pass a function that takes that matrix and returns a
     positive scalar.
@@ -333,20 +345,30 @@ def estimate_covariance(X, T, *, mean=None, chunks=None, stride=1, rng=None,
     if any(len(trial) <= T for trial in series):
         raise ValueError('T must be shorter than the shortest time series '
                          '(use 2 * model.T as the window length for DCA).')
+    tune_mean = regularization == 'kron' and kron_params is None and mean is None
     if mean is None:
         mean = (np.concatenate(X) if trialized else X).mean(axis=0, keepdims=True)
     N = series[0].shape[-1]
     lag_options = dict(stride=stride, stride_tricks=stride_tricks, rng=rng)
 
     segment_lengths = None
+    window_starts = None
     if chunks is None and (not trialized or regularization == 'kron'):
-        if trialized:
+        if tune_mean:
+            windows, starts = zip(*(_form_lag_matrix(trial, T, **lag_options, return_starts=True)
+                                    for trial in series))
+            segment_lengths = [len(block) for block in windows]
+            X_with_lags = np.concatenate(windows) if trialized else windows[0]
+            offsets = np.cumsum([0] + [len(trial) for trial in series[:-1]])
+            window_starts = np.concatenate([start + offset for start, offset in zip(starts, offsets)])
+            centered = X_with_lags - np.tile(mean, T)
+        elif trialized:
             windows = [form_lag_matrix(trial - mean, T, **lag_options) for trial in series]
             segment_lengths = [len(block) for block in windows]
-            X_with_lags = np.concatenate(windows)
+            X_with_lags = centered = np.concatenate(windows)
         else:
-            X_with_lags = form_lag_matrix(X - mean, T, **lag_options)
-        cov_est = np.atleast_2d(np.cov(X_with_lags, rowvar=False))
+            X_with_lags = centered = form_lag_matrix(X - mean, T, **lag_options)
+        cov_est = np.dot(centered.T, centered) / (len(centered) - 1.)
     else:
         # Pool second moments around the common mean without stacking lag windows.
         cov_est = np.zeros((N * T, N * T))
@@ -374,7 +396,8 @@ def estimate_covariance(X, T, *, mean=None, chunks=None, stride=1, rng=None,
             alpha_vals = np.concatenate([[0.], np.logspace(-2, -1, 10)])
             _, (ri, si, ai) = cv_toeplitz(X_with_lags, T, N, r_vals, sigma_vals, alpha_vals,
                                          num_folds=reg_ops.get('num_folds', 5),
-                                         segment_lengths=segment_lengths)
+                                         segment_lengths=segment_lengths,
+                                         window_starts=window_starts, mean=None if tune_mean else 0.)
             kron_params = (r_vals[ri], sigma_vals[si], alpha_vals[ai])
         cov_est = toeplitz_reg_taper_shrink(cov_est, T, N, *kron_params)
     else:
@@ -885,6 +908,7 @@ def block_toeplitz_covariance(X, S_X, T, max_iter=100, tol=1e-6):
             new_ll = -.5 * (tr + logdets - d)
         if abs(new_ll - ll) / max([1., abs(new_ll), abs(ll)]) < tol:
             break
+        ll = new_ll
     return R_X
 
 
@@ -1017,7 +1041,7 @@ def taper_cov(cov, T, N, sigma):
 
 
 def cv_toeplitz(X_with_lags, T, N, r_vals, sigma_vals, alpha_vals, num_folds=10, verbose=False,
-                *, segment_lengths=None):
+                *, segment_lengths=None, window_starts=None, mean=None):
     if not 2 <= num_folds <= len(X_with_lags) // 2:
         raise ValueError('Kronecker CV needs at least two folds of two lag windows each.')
     P = build_P(T)
@@ -1025,6 +1049,9 @@ def cv_toeplitz(X_with_lags, T, N, r_vals, sigma_vals, alpha_vals, num_folds=10,
     if segment_lengths is None:
         segment_lengths = [len(X_with_lags)]
     boundaries = np.r_[0, np.cumsum(segment_lengths)]
+    if mean is None and window_starts is None:
+        window_starts = np.arange(len(X_with_lags)) + np.repeat(
+            np.arange(len(segment_lengths)) * (T - 1), segment_lengths)
 
     for cv_iter, test in enumerate(np.array_split(np.arange(len(X_with_lags)), num_folds)):
         if verbose:
@@ -1039,8 +1066,19 @@ def cv_toeplitz(X_with_lags, T, N, r_vals, sigma_vals, alpha_vals, num_folds=10,
             raise ValueError('Too few training lag windows for Kronecker CV.')
         X_test = X_with_lags[test]
         num_samples = len(X_test)
-        cov_train = np.atleast_2d(np.cov(X_train.T))
-        cov_test = np.atleast_2d(np.cov(X_test.T))
+        if mean is None:
+            train_starts = np.r_[window_starts[:start], window_starts[stop:]]
+            # Count each training bin once, including when retained windows overlap.
+            new_bins = np.diff(train_starts, prepend=train_starts[0] - T)
+            unique_bins = np.arange(T) >= (T - new_bins[:, None])
+            fold_mean = X_train.reshape(-1, T, N)[unique_bins].mean(axis=0)
+        else:
+            fold_mean = mean
+        center = np.broadcast_to(fold_mean, (T, N)).reshape(-1)
+        X_train = X_train - center
+        X_test = X_test - center
+        cov_train = np.dot(X_train.T, X_train) / (len(X_train) - 1)
+        cov_test = np.dot(X_test.T, X_test) / num_samples
 
         R_C = pv_rearrange(cov_train, T, N)
         to_svd = P.dot(R_C)

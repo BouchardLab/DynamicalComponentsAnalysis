@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from dca.dca import init_coef
+from dca import cov_util
 from dca.data_util import form_lag_matrix
 from dca.synth_data import gen_lorenz_data
 from dca.cov_util import (calc_cross_cov_mats_from_cov,
@@ -94,6 +95,16 @@ def test_cross_cov_mats_from_data_chunks_3d():
     assert_allclose(ccms, ccms2, rtol=1e-2)
 
 
+@pytest.mark.parametrize('mean', [None, np.array([0., 1.])])
+def test_covariance_centering_across_input_formats(mean):
+    X = np.random.RandomState(7).normal(size=(20, 2)) + np.array([2., -3.])
+    center = X.mean(axis=0) if mean is None else mean
+    windows = form_lag_matrix(X - center, 3)
+    expected = calc_cross_cov_mats_from_cov(windows.T @ windows / (len(windows) - 1), 3, 2)
+    for data, chunks in [(X, None), ([X], None), (X, 2), ([X], 2)]:
+        assert_allclose(calc_cross_cov_mats_from_data(data, 3, mean=mean, chunks=chunks), expected)
+
+
 def test_compare_ccm_cov_pi(lorenz_dataset):
     """Test whether calculating PI from cross cov mats versus a cov mat
     gives equivalent PI."""
@@ -164,12 +175,12 @@ def test_projected_cov_calc(lorenz_dataset):
     pccms = project_cross_cov_mats(ccms, V)
     cov = calc_cov_from_cross_cov_mats(pccms)
 
-    XL = form_lag_matrix(X, T)
+    XL = form_lag_matrix(X - X.mean(axis=0), T)
     big_V = np.zeros((T * N, T * d))
     for ii in range(T):
         big_V[ii * N:(ii + 1) * N, ii * d:(ii + 1) * d] = V
     Xp = XL.dot(big_V)
-    cov2 = np.cov(Xp, rowvar=False)
+    cov2 = (Xp.T @ Xp) / (len(Xp) - 1)
     cov2 = toeplitzify(cov2, T, d)
     assert_allclose(cov, cov2)
 
@@ -193,6 +204,31 @@ def test_regularize_cov(lorenz_dataset):
     X = X[:, :3]
     calc_cross_cov_mats_from_data(X, 5, regularization='kron',
                                   reg_ops={'num_folds': 3})
+
+
+@pytest.mark.parametrize('mean', [None, 0.])
+def test_kron_cv_centers_validation_using_training_bins(monkeypatch, mean):
+    rng = np.random.RandomState(4)
+    trials = [rng.normal(size=(9, 2)), rng.normal(size=(9, 2)) + 5.]
+    starts = np.array([0, 2, 3, 6])
+    bins = starts[:, None] + np.arange(3)
+    windows = [trial[bins].reshape(4, 6) for trial in trials]
+    validation_moments = []
+
+    def record_likelihood(covariance, sample_covariance, num_samples):
+        validation_moments.append(sample_covariance)
+        return 0.
+
+    monkeypatch.setattr(cov_util, 'gaussian_log_likelihood', record_likelihood)
+    cov_util.cv_toeplitz(np.concatenate(windows), 3, 2, [1], [1.], [0.1],
+                        num_folds=2, segment_lengths=[4, 4],
+                        window_starts=np.r_[starts, starts + len(trials[0])], mean=mean)
+
+    assert len(validation_moments) == 2
+    for held_out, observed in enumerate(validation_moments):
+        center = trials[1 - held_out][np.unique(bins)].mean(axis=0) if mean is None else mean
+        centered = (trials[held_out][bins] - center).reshape(4, 6)
+        assert_allclose(observed, centered.T @ centered / len(centered))
 
 
 def test_toeplitz_spectrum_repair():

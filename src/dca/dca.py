@@ -213,7 +213,7 @@ class DynamicalComponentsAnalysis(SingleProjectionComponentsAnalysis):
             axis=0, keepdims=True)
         settings = dict(regularization=regularization, covariance_mask=covariance_mask,
                         cross_only_lambda=cross_only_lambda)
-        self.covariance_ = self._estimate(X, T, self.rng, mean=mean, reg_ops=reg_ops, **settings)
+        self.covariance_ = self._estimate(X, T, self.rng, reg_ops=reg_ops, **settings)
         self.T, self.T_fit, self.mean_ = T, None, mean
         self._covariance_settings = dict(settings, kron_params=self.covariance_.kron_params)
         self._training_data = X

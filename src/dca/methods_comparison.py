@@ -89,8 +89,6 @@ class ForecastableComponentsAnalysis(object):
             d = self.d
         if d > 1:
             raise ValueError
-        if T is None:
-            T = self.T
         self.pca = PCA(whiten=True)
         X = self.pca.fit_transform(X)
         if n_init is None:
@@ -104,16 +102,9 @@ class ForecastableComponentsAnalysis(object):
         idx = np.argmax(pis)
         self.coef_ = coefs[idx]
 
-    def _fit_projection(self, X, d=None):
-        if d is None:
-            d = self.d
-        if d > 1:
-            raise ValueError
+    def _fit_projection(self, X, d):
         N = X.shape[1]
         V_init = init_coef(N, d, self.rng, self.init)
-
-        v = torch.tensor(V_init, requires_grad=True,
-                         device=self.device, dtype=self.dtype)
 
         Xt = X
         if not isinstance(Xt, torch.Tensor):

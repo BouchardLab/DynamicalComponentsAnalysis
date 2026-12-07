@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from dca.dca import init_coef
+from dca import cov_util
 from dca.data_util import form_lag_matrix
 from dca.synth_data import gen_lorenz_data
 from dca.cov_util import (calc_cross_cov_mats_from_cov,
@@ -34,7 +35,9 @@ def test_T_too_large():
     """
     X = np.random.randn(100, 5)
     T = 99
-    calc_cross_cov_mats_from_data(X, T)
+    # There are only two lag windows at this boundary; exercise the length check
+    # without asking the iterative repair to solve a nearly singular projection.
+    calc_cross_cov_mats_from_data(X, T, spectrum_repair='offset_spectrum')
     T = 100
     with pytest.raises(ValueError):
         calc_cross_cov_mats_from_data(X, T)
@@ -50,6 +53,21 @@ def test_cross_cov_round_trip():
     cov = calc_cov_from_cross_cov_mats(ccms)
     ccms2 = calc_cross_cov_mats_from_cov(cov, T, N)
     assert_allclose(ccms, ccms2)
+
+
+@pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason='CUDA unavailable'))])
+def test_extract_lag_blocks_preserves_tensor_dtype_and_device(device):
+    T, N = 5, 3
+    cov = np.random.RandomState(0).normal(size=(T * N, T * N)).T
+    expected = toeplitzify(cov, T, N)[:, :N].reshape(T, N, N)
+    assert_allclose(calc_cross_cov_mats_from_cov(cov, T, N), expected)
+
+    tensor = torch.tensor(cov, dtype=torch.float64, device=device, requires_grad=True)
+    lags = calc_cross_cov_mats_from_cov(tensor, T, N)
+    torch.testing.assert_close(lags, tensor.new_tensor(expected))
+    lags.sum().backward()
+    assert tensor.grad is not None and torch.isfinite(tensor.grad).all()
 
 
 def test_cross_cov_mats_from_data_chunks_2d():
@@ -75,6 +93,16 @@ def test_cross_cov_mats_from_data_chunks_3d():
     ccms = calc_cross_cov_mats_from_data(X, 3, chunks=10)
     ccms2 = calc_cross_cov_mats_from_data(X, 3)
     assert_allclose(ccms, ccms2, rtol=1e-2)
+
+
+@pytest.mark.parametrize('mean', [None, np.array([0., 1.])])
+def test_covariance_centering_across_input_formats(mean):
+    X = np.random.RandomState(7).normal(size=(20, 2)) + np.array([2., -3.])
+    center = X.mean(axis=0) if mean is None else mean
+    windows = form_lag_matrix(X - center, 3)
+    expected = calc_cross_cov_mats_from_cov(windows.T @ windows / (len(windows) - 1), 3, 2)
+    for data, chunks in [(X, None), ([X], None), (X, 2), ([X], 2)]:
+        assert_allclose(calc_cross_cov_mats_from_data(data, 3, mean=mean, chunks=chunks), expected)
 
 
 def test_compare_ccm_cov_pi(lorenz_dataset):
@@ -147,12 +175,12 @@ def test_projected_cov_calc(lorenz_dataset):
     pccms = project_cross_cov_mats(ccms, V)
     cov = calc_cov_from_cross_cov_mats(pccms)
 
-    XL = form_lag_matrix(X, T)
+    XL = form_lag_matrix(X - X.mean(axis=0), T)
     big_V = np.zeros((T * N, T * d))
     for ii in range(T):
         big_V[ii * N:(ii + 1) * N, ii * d:(ii + 1) * d] = V
     Xp = XL.dot(big_V)
-    cov2 = np.cov(Xp, rowvar=False)
+    cov2 = (Xp.T @ Xp) / (len(Xp) - 1)
     cov2 = toeplitzify(cov2, T, d)
     assert_allclose(cov, cov2)
 
@@ -162,11 +190,57 @@ def test_projected_cov_calc(lorenz_dataset):
     assert_allclose(tcov.numpy(), cov2)
 
 
+def test_projection_keeps_odd_number_of_lags():
+    rng = np.random.RandomState(0)
+    lags, proj = rng.normal(size=(5, 3, 3)), rng.normal(size=(3, 2))
+    expected = np.stack([proj.T @ lag @ proj for lag in lags])
+    assert_allclose(project_cross_cov_mats(lags, proj), expected)
+    tensor_lags = torch.tensor(lags)
+    torch.testing.assert_close(project_cross_cov_mats(tensor_lags, proj), tensor_lags.new_tensor(expected))
+
+
 def test_regularize_cov(lorenz_dataset):
     _, _, X, _, _ = lorenz_dataset
     X = X[:, :3]
     calc_cross_cov_mats_from_data(X, 5, regularization='kron',
                                   reg_ops={'num_folds': 3})
+
+
+@pytest.mark.parametrize('mean', [None, 0.])
+def test_kron_cv_centers_validation_using_training_bins(monkeypatch, mean):
+    rng = np.random.RandomState(4)
+    trials = [rng.normal(size=(9, 2)), rng.normal(size=(9, 2)) + 5.]
+    starts = np.array([0, 2, 3, 6])
+    bins = starts[:, None] + np.arange(3)
+    windows = [trial[bins].reshape(4, 6) for trial in trials]
+    validation_moments = []
+
+    def record_likelihood(covariance, sample_covariance, num_samples):
+        validation_moments.append(sample_covariance)
+        return 0.
+
+    monkeypatch.setattr(cov_util, 'gaussian_log_likelihood', record_likelihood)
+    cov_util.cv_toeplitz(np.concatenate(windows), 3, 2, [1], [1.], [0.1],
+                        num_folds=2, segment_lengths=[4, 4],
+                        window_starts=np.r_[starts, starts + len(trials[0])], mean=mean)
+
+    assert len(validation_moments) == 2
+    for held_out, observed in enumerate(validation_moments):
+        center = trials[1 - held_out][np.unique(bins)].mean(axis=0) if mean is None else mean
+        centered = (trials[held_out][bins] - center).reshape(4, 6)
+        assert_allclose(observed, centered.T @ centered / len(centered))
+
+
+def test_toeplitz_spectrum_repair():
+    from dca.cov_util import clip_spectrum_and_toeplitz, offset_spectrum
+
+    cov = np.array([[1., 2.], [2., 1.]])
+    floor = 0.1
+    repaired = clip_spectrum_and_toeplitz(cov, 2, 1, floor)
+    assert_allclose(repaired, [[1.55, 1.45], [1.45, 1.55]], atol=1e-7)
+    assert np.linalg.eigvalsh(repaired)[0] >= floor
+    offset_spectrum(cov, floor)
+    assert_allclose(cov, [[2.1, 2.], [2., 2.1]])
 
 
 def test_stride_pi(lorenz_dataset):

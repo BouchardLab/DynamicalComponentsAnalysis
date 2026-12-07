@@ -1,25 +1,21 @@
-import logging, time
-from copy import copy, deepcopy
+import time
 import numpy as np
-import scipy.stats
+import scipy.linalg
 from scipy.optimize import minimize
 from scipy.signal.windows import hann
-from sklearn.model_selection import KFold
+from sklearn.base import BaseEstimator
 from sklearn.utils import check_random_state
 
 import torch
 import torch.fft
 import torch.nn.functional as F
 
-from .base import SingleProjectionComponentsAnalysis, ortho_reg_fn, init_coef, ObjectiveWrapper
-from .cov_util import CovarianceEstimate, estimate_covariance
+from .base import SingleProjectionComponentsAnalysis, ortho_reg_fn, init_coef
+from .cov_util import CovarianceEstimate, estimate_covariance, null_covariances
 
 __all__ = ['DynamicalComponentsAnalysis',
            'DynamicalComponentsAnalysisFFT',
            'build_loss']
-
-
-logging.basicConfig()
 
 
 def build_loss(cross_cov_mats, d, ortho_lambda=1., block_toeplitz=False, *, clip_factor=None):
@@ -54,7 +50,7 @@ def build_loss(cross_cov_mats, d, ortho_lambda=1., block_toeplitz=False, *, clip
     return loss
 
 
-class DynamicalComponentsAnalysis(SingleProjectionComponentsAnalysis):
+class DynamicalComponentsAnalysis(SingleProjectionComponentsAnalysis, BaseEstimator):
     """Dynamical Components Analysis.
 
     Runs DCA on multidimensional timeseries data X to discover a projection
@@ -70,9 +66,8 @@ class DynamicalComponentsAnalysis(SingleProjectionComponentsAnalysis):
         Size of time windows across which to compute mutual information. Total window length will be
         `2 * T`. When fitting a model, the length of the shortest timeseries must be greater than
         `2 * T` and for good performance should be much greater than `2 * T`.
-    init : str
-        Options: "random_ortho", "random", or "PCA"
-        Method for initializing the projection matrix.
+    init : str or ndarray
+        Use "random_ortho", "random", "uniform", or an array of initial coefficients.
     n_init : int
         Number of random initializations. Default is 1.
     stride : int
@@ -90,11 +85,10 @@ class DynamicalComponentsAnalysis(SingleProjectionComponentsAnalysis):
         Coefficient on term that keeps V close to orthonormal.
     verbose : bool
         Verbosity during optimization.
-    use_scipy : bool
-        Whether to use SciPy or Pytorch L-BFGS-B. Default is True. Pytorch is not well tested.
-    block_toeplitz : bool
-        If True, uses the block-Toeplitz logdet algorithm which is typically faster and less
-        memory intensive on cpu for `T >~ 10` and `d >~ 40`.
+    block_toeplitz : bool or None
+        Use the block-Toeplitz log determinant algorithm when the covariance
+        has no low-rank correction. By default, use it for fits with
+        `T > 10` and `d > 40`.
     method : str
         'toeplitzify' for naive averaging to compute the covariance, which is faster but less
         accurate for very small datasets. 'ML' for maximum likelihood block toeplitz covariance
@@ -116,13 +110,16 @@ class DynamicalComponentsAnalysis(SingleProjectionComponentsAnalysis):
         returns a positive scalar.
     init_aggregation : {'best', 'projector_mean'}
         Keep the restart with highest PI (default), or average the fitted subspace projectors.
+    covariance : None or 'precomputed'
+        With 'precomputed', fit accepts a CovarianceEstimate. With None, fit
+        estimates the covariance from a time series or separate trials.
 
     Attributes
     ----------
     T : int
         Default T used for PI.
     T_fit : int
-        T used for last cross covariance estimation.
+        PI half-window used for the last projection fit.
     d : int
         Default d used for fitting the projection.
     d_fit : int
@@ -134,35 +131,30 @@ class DynamicalComponentsAnalysis(SingleProjectionComponentsAnalysis):
         Just a convenience alias for ``covariance_.lag_blocks``.
     coef_ : ndarray (N, d)
         Projection matrix from fit.
+    restarts_ : list of (ndarray, float)
+        Projection and training PI for each initialization, in draw order.
+    T_cov_ : int
+        PI half-window configured when the training covariance was loaded.
     """
     def __init__(self, d=None, T=None, init="random_ortho", n_init=1, stride=1,
                  chunk_cov_estimate=None, tol=1e-6, ortho_lambda=10., verbose=False,
                  block_toeplitz=None, method='toeplitzify', device="cpu", dtype=torch.float64,
                  rng_or_seed=None, *, spectrum_repair='clip_spectrum',
-                 clip_floor=1e-6, init_aggregation='best'):
+                 clip_floor=1e-6, init_aggregation='best', covariance=None):
 
-        super(DynamicalComponentsAnalysis,
-              self).__init__(d=d, T=T, init=init, n_init=n_init, stride=stride,
-                             chunk_cov_estimate=chunk_cov_estimate, tol=tol, verbose=verbose,
-                             device=device, dtype=dtype, rng_or_seed=rng_or_seed)
+        super().__init__(d=d, T=T, init=init, n_init=n_init, stride=stride,
+                         chunk_cov_estimate=chunk_cov_estimate, tol=tol, verbose=verbose,
+                         device=device, dtype=dtype, rng_or_seed=rng_or_seed)
 
         self.ortho_lambda = ortho_lambda
-        if block_toeplitz is None:
-            try:
-                if d > 40 and T > 10:
-                    self.block_toeplitz = True
-                else:
-                    self.block_toeplitz = False
-            except TypeError:
-                self.block_toeplitz = False
-        else:
-            self.block_toeplitz = block_toeplitz
+        self.block_toeplitz = block_toeplitz
+        self.rng_or_seed = rng_or_seed
+        self.covariance = covariance
         self.covariance_ = None
+        self._reset_fit()
         self.method = method
         self.spectrum_repair = spectrum_repair
         self.clip_floor = clip_floor
-        if init_aggregation not in ('best', 'projector_mean'):
-            raise ValueError('init_aggregation must be best or projector_mean.')
         self.init_aggregation = init_aggregation
 
     @property
@@ -172,68 +164,127 @@ class DynamicalComponentsAnalysis(SingleProjectionComponentsAnalysis):
 
     @cross_covs.setter
     def cross_covs(self, lags):
-        self.covariance_ = (None if lags is None else CovarianceEstimate(
-            torch.as_tensor(lags, device=self.device, dtype=self.dtype)))
+        if lags is None:
+            self.covariance_ = None
+            self._reset_fit()
+        else:
+            self._set_covariance(CovarianceEstimate(lags))
 
-    def fit(self, X, d=None, T=None, n_init=None, *, regularization=None, reg_ops=None,
-            covariance_mask='none', cross_only_lambda=0.1):
-        """Fit a projection to a time series or a list of separate trials.
+    def fit(self, X, y=None, *, d=None, T=None, n_init=None, regularization=None, reg_ops=None,
+            covariance_mask=None, cross_only_lambda=None, mean=None):
+        """Fit a projection to samples or to a precomputed CovarianceEstimate.
 
         Set ``regularization='kron'`` to tune a Kronecker covariance estimate.
         ``covariance_mask`` is ``'none'``, ``'emergence'`` (keep each lag block's diagonal),
         or ``'cross_only'`` (replace lagged diagonals with cross-predictable autocovariance).
         ``cross_only_lambda`` scales the ridge by mean spectral power at each frequency
         to stabilize prediction from correlated features.
+        Supply ``mean`` in precomputed mode when transform() should center samples.
         """
-        return super().fit(X, d=d, T=T, n_init=n_init, regularization=regularization,
-                           reg_ops=reg_ops, covariance_mask=covariance_mask,
-                           cross_only_lambda=cross_only_lambda)
+        if self.covariance == 'precomputed':
+            if not isinstance(X, CovarianceEstimate):
+                raise TypeError("covariance='precomputed' requires a CovarianceEstimate.")
+            if any(value is not None for value in (regularization, reg_ops, covariance_mask, cross_only_lambda)):
+                raise ValueError('Covariance estimation options apply to sample input. Apply them when computing the estimate.')
+            self._set_covariance(X, T=T, mean=mean)
+            self.rng = check_random_state(self.rng_or_seed)
+        elif self.covariance is None:
+            if isinstance(X, CovarianceEstimate):
+                raise TypeError("Use covariance='precomputed' to fit a CovarianceEstimate.")
+            if mean is not None:
+                raise ValueError('fit computes the training mean from samples. Supply mean for precomputed input.')
+            self.rng = check_random_state(self.rng_or_seed)
+            self.estimate_data_statistics(
+                X, T=T, regularization=regularization, reg_ops=reg_ops,
+                covariance_mask='none' if covariance_mask is None else covariance_mask,
+                cross_only_lambda=0.1 if cross_only_lambda is None else cross_only_lambda)
+        else:
+            raise ValueError("covariance must be None or 'precomputed'.")
+        self.fit_projection(d=d, n_init=n_init)
+        return self
+
+    def fit_transform(self, X, y=None, **fit_params):
+        """Fit on samples and project them after subtracting their training mean."""
+        if self.covariance == 'precomputed':
+            raise ValueError('Use fit(estimate) and transform(samples) in precomputed mode.')
+        return self.fit(X, y, **fit_params).transform(X)
+
+    def __sklearn_is_fitted__(self):
+        return self.coef_ is not None
 
     def estimate_data_statistics(self, X, T=None, regularization=None, reg_ops=None, *,
                                  covariance_mask='none', cross_only_lambda=0.1):
-        """Estimate the cross covariance matrix from data.
-
-        Parameters
-        ----------
-        X : ndarray or list of ndarrays
-            Data to estimate the cross covariance matrix.
-        T : int
-            T for PI calculation (optional).
-        regularization : str
-            Whether to regularize cross covariance estimation.
-        reg_ops : dict
-            Options for cross covariance regularization.
-        """
+        """Estimate and store window covariance from samples or independent trials."""
         T = self.T if T is None else T
-        if T is None or T < 1:
-            raise ValueError('T must be positive.')
+        if isinstance(T, (bool, np.bool_)) or not isinstance(T, (int, np.integer)) or T < 1:
+            raise ValueError('T must be a positive integer.')
+        segmented = isinstance(X, list) or X.ndim == 3
         start = time.time()
         self._logger.info('Starting cross covariance estimate.')
-        mean = (np.concatenate(X) if isinstance(X, list) or X.ndim == 3 else X).mean(
-            axis=0, keepdims=True)
+        mean = (np.concatenate(X) if segmented else X).mean(axis=0, keepdims=True)
         settings = dict(regularization=regularization, covariance_mask=covariance_mask,
                         cross_only_lambda=cross_only_lambda)
-        self.covariance_ = self._estimate(X, T, self.rng, reg_ops=reg_ops, **settings)
-        self.T, self.T_fit, self.mean_ = T, None, mean
-        self._covariance_settings = dict(settings, kron_params=self.covariance_.kron_params)
-        self._training_data = X
-        delta_time = round((time.time() - start) / 60., 1)
-        self._logger.info('Cross covariance estimate took {:0.1f} minutes.'.format(delta_time))
-
+        estimate = self._estimate(X, T, self.rng, reg_ops=reg_ops, **settings)
+        self._set_covariance(estimate, T=T, mean=mean, data=X,
+                             covariance_mask=covariance_mask, cross_only_lambda=cross_only_lambda)
+        self._logger.info('Cross covariance estimate took %.1f minutes.', (time.time() - start) / 60)
         return self
 
     def _estimate(self, X, T, rng, **settings):
-        estimate = estimate_covariance(
+        return estimate_covariance(
             X, 2 * T, chunks=self.chunk_cov_estimate, stride=self.stride, rng=rng,
             method=self.method, spectrum_repair=self.spectrum_repair, clip_floor=self.clip_floor,
             **settings)
+
+    def _covariance_on_device(self, estimate):
         lags = torch.as_tensor(estimate.lag_blocks, device=self.device, dtype=self.dtype)
         factor = estimate.clip_factor
         if factor is not None:
             factor = torch.as_tensor(factor, device=self.device, dtype=self.dtype)
         return CovarianceEstimate(lags, factor, estimate.kron_params)
 
+    def _reset_fit(self):
+        self.coef_ = self.d_fit = self.T_fit = None
+        self.restarts_ = []
+        self.mean_ = self.T_cov_ = None
+        self._training_data = self._covariance_settings = None
+
+    def _set_covariance(self, estimate, *, T=None, mean=None, data=None,
+                        covariance_mask=None, cross_only_lambda=None):
+        """Install training covariance and clear the previous projection."""
+        estimate = self._covariance_on_device(estimate)
+        lags = estimate.lag_blocks
+        factor = estimate.clip_factor
+        if factor is not None and factor.shape[:-1] != lags.shape[:2]:
+            raise ValueError('clip_factor must have shape (lags, N, rank).')
+        T = self.T if T is None else T
+        if isinstance(T, (bool, np.bool_)) or not isinstance(T, (int, np.integer)) or T < 1:
+            raise ValueError('Set T to a positive integer on the model or pass T to fit().')
+        if T > len(lags) // 2:
+            raise ValueError(f'T={T} requires {2 * T} lag blocks, but the estimate has {len(lags)}.')
+        if mean is not None and data is None:
+            mean = np.asarray(mean)
+            if (mean.shape not in ((lags.shape[1],), (1, lags.shape[1]))
+                    or mean.dtype.kind not in 'fiu' or not np.isfinite(mean).all()):
+                raise ValueError('mean must contain one finite value per feature.')
+            mean = mean.copy()
+        self._reset_fit()
+        self.T_cov_, self.mean_ = T, mean
+        self.covariance_ = estimate
+        self._covariance_settings = dict(
+            regularization='kron' if estimate.kron_params is not None else None,
+            covariance_mask=covariance_mask, cross_only_lambda=cross_only_lambda,
+            kron_params=estimate.kron_params)
+        self._training_data = data
+
+    def _use_block_toeplitz(self, d, T):
+        if self.block_toeplitz is not None:
+            return self.block_toeplitz
+        return d > 40 and T > 10
+
     def _select_projection(self, coefs, scores):
+        if self.init_aggregation not in ('best', 'projector_mean'):
+            raise ValueError('init_aggregation must be best or projector_mean.')
         if self.init_aggregation == 'best' or len(coefs) == 1:
             return super()._select_projection(coefs, scores)
         projector = sum(V @ V.T for V in coefs) / len(coefs)
@@ -241,177 +292,122 @@ class DynamicalComponentsAnalysis(SingleProjectionComponentsAnalysis):
                                                                len(projector) - 1))[1]
 
     def _fit_projection(self, d=None, T=None, record_V=False):
-        """Fit the projection matrix.
-
-        Parameters
-        ----------
-        d : int
-            Dimensionality of the projection (optional.)
-        T : int
-            T for PI calculation (optional). Default is `self.T`. If `T` is set here
-            it must be less than or equal to `self.T` or self.estimate_cross_covariance() must
-            be called with a larger `T`.
-        record_V : bool
-            If True, saves a copy of V at each optimization step. Default is False.
-        """
-        if d is None:
-            d = self.d
-        if self.cross_covs is None:
-            raise ValueError('Call estimate_data_statistics() first.')
-        if d is None or not 1 <= d <= self.cross_covs.shape[1]:
-            raise ValueError('d must be between 1 and the number of features.')
-        self.d_fit = d
-        if T is None:
-            T = self.T
-        if T < 1:
-            raise ValueError
-        if (2 * T) > self.cross_covs.shape[0]:
-            raise ValueError('T must less than or equal to the value when ' +
-                             '`estimate_data_statistics()` was called.')
-        self.T_fit = T
-
+        if self.covariance_ is None:
+            raise ValueError('Call estimate_data_statistics() or fit() first.')
+        d = self.d if d is None else d
+        T = self.T_cov_ if T is None else T
+        if (isinstance(d, (bool, np.bool_)) or not isinstance(d, (int, np.integer))
+                or not 1 <= d <= self.cross_covs.shape[1]):
+            raise ValueError('d must be an integer between 1 and the number of features.')
+        if (isinstance(T, (bool, np.bool_)) or not isinstance(T, (int, np.integer))
+                or not 1 <= T <= self.T_cov_):
+            raise ValueError('T must be a positive integer at most the covariance fitting window.')
         covariance = self.covariance_.window(2 * T)
         N = covariance.lag_blocks.shape[1]
         V_init = init_coef(N, d, self.rng, self.init)
-        loss_fn = build_loss(covariance, d, self.ortho_lambda, self.block_toeplitz)
+        block_toeplitz = self._use_block_toeplitz(d, T)
+        loss_fn = build_loss(covariance, d, self.ortho_lambda, block_toeplitz)
 
-        def f_params(v_flat, requires_grad=True):
-            v_flat_torch = torch.tensor(v_flat,
-                                        requires_grad=requires_grad,
-                                        device=self.device,
-                                        dtype=self.dtype)
-            return loss_fn(v_flat_torch), v_flat_torch
-        objective = ObjectiveWrapper(f_params)
+        def objective(v_flat):
+            v = torch.tensor(v_flat, device=self.device, dtype=self.dtype, requires_grad=True)
+            loss = loss_fn(v)
+            loss.backward()
+            return loss.item(), v.grad.detach().cpu().numpy().astype(float)
 
-        def null_callback(*args, **kwargs):
-            pass
-
+        callback = None
         if self.verbose or record_V:
             if record_V:
-                self.V_seq = [V_init]
+                self.V_seq = []
 
-            def callback(v_flat, objective):
+            def callback(v_flat):
+                basis = v_flat.reshape(N, d)
                 if record_V:
-                    self.V_seq.append(v_flat.reshape(N, d))
+                    self.V_seq.append(basis.copy())
                 if self.verbose:
-                    loss, v_flat_torch = objective.core_computations(v_flat,
-                                                                     requires_grad=False)
-                    v_torch = v_flat_torch.reshape(N, d)
-                    reg_val = ortho_reg_fn(self.ortho_lambda, v_torch)
-                    loss = loss.detach().cpu().numpy()
-                    reg_val = reg_val.detach().cpu().numpy()
-                    PI = -(loss - reg_val)
-                    string = "Loss {}, PI: {} nats, reg: {}"
-                    self._logger.info(string.format(str(np.round(loss, 4)),
-                                                    str(np.round(PI, 4)),
-                                                    str(np.round(reg_val, 4))))
+                    with torch.no_grad():
+                        V = torch.as_tensor(basis, device=self.device, dtype=self.dtype)
+                        pi = covariance.predictive_information(V, block_toeplitz=block_toeplitz).item()
+                        penalty = ortho_reg_fn(self.ortho_lambda, V).item()
+                    self._logger.info('Loss %.4f, PI: %.4f nats, reg: %.4f', penalty - pi, pi, penalty)
 
-            callback(V_init, objective)
-        else:
-            callback = null_callback
+            callback(V_init)
 
-        opt = minimize(objective.func, V_init.ravel(), method='L-BFGS-B', jac=objective.grad,
-                       options={'disp': self.verbose, 'ftol': self.tol},
-                       callback=lambda x: callback(x, objective))
-        v = opt.x.reshape(N, d)
+        opt = minimize(objective, V_init.ravel(), method='L-BFGS-B', jac=True,
+                       options={'disp': self.verbose, 'ftol': self.tol}, callback=callback)
 
-        # Orthonormalize the basis prior to returning it
-        V_opt = scipy.linalg.orth(v)
+        V_opt = scipy.linalg.orth(opt.x.reshape(N, d))
+        if V_opt.shape[1] != d:
+            raise ValueError(f'Fitting {d} components produced a rank-{V_opt.shape[1]} projection.')
         V = torch.as_tensor(V_opt, device=self.device, dtype=self.dtype)
-        final_pi = covariance.predictive_information(V, block_toeplitz=self.block_toeplitz).item()
+        final_pi = covariance.predictive_information(V, block_toeplitz=block_toeplitz).item()
+        self.d_fit, self.T_fit = d, T
         return V_opt, final_pi
 
-    def score(self, X=None, *, covariance_mask=None, cross_only_lambda=None,
+    def score(self, X=None, y=None, *, covariance_mask=None, cross_only_lambda=None,
               null_correction=None, n_nulls=100, random_state=None):
-        """Score the fitted projection in nats, on training data by default.
+        """Score the fitted projection in nats, using the training covariance by default.
 
         Mask and ridge default to the fitted settings. ``null_correction='shuffle'``
         permutes time bins jointly, while ``'feature_shuffle'`` permutes each feature
         independently. Both estimate finite-sample bias as mean null PI at the
         fixed projection and subtract it from the raw score. They use the fitted
         Kronecker parameters if applicable. Shuffling preserves the
-        lengths of trials or segments when forming lag windows.
+        lengths of trials or segments when forming lag windows. You can also
+        pass a callable accepting (X, rng) and returning a surrogate split.
+        Pass a CovarianceEstimate to score the projection directly. After fitting
+        a precomputed covariance, supply samples and covariance_mask to re-estimate
+        covariance from samples. The cross_only mask also requires cross_only_lambda.
         """
-        if self.coef_ is None or self.T_fit is None:
+        if self.coef_ is None:
             raise ValueError('Fit a projection before scoring.')
-        if null_correction not in (None, 'shuffle', 'feature_shuffle'):
-            raise ValueError('null_correction must be None, shuffle, or feature_shuffle.')
-        if null_correction is not None and n_nulls < 1:
-            raise ValueError('n_nulls must be positive.')
+        if not callable(null_correction) and null_correction not in (None, 'shuffle', 'feature_shuffle'):
+            raise ValueError('null_correction must be None, shuffle, feature_shuffle, or a callable.')
+        if null_correction is not None and (
+                isinstance(n_nulls, (bool, np.bool_)) or
+                not isinstance(n_nulls, (int, np.integer)) or n_nulls < 1):
+            raise ValueError('n_nulls must be a positive integer.')
+
+        V = torch.as_tensor(self.coef_, device=self.device, dtype=self.dtype)
+        block_toeplitz = self._use_block_toeplitz(self.d_fit, self.T_fit)
+
+        def pi(estimate):
+            return self._covariance_on_device(estimate).window(2 * self.T_fit).predictive_information(
+                V, block_toeplitz=block_toeplitz).item()
+
+        if isinstance(X, CovarianceEstimate):
+            if any(value is not None for value in (covariance_mask, cross_only_lambda, null_correction)):
+                raise ValueError('Masking or null correction requires sample input.')
+            return pi(X)
 
         settings = self._covariance_settings.copy()
         if covariance_mask is not None:
             settings['covariance_mask'] = covariance_mask
         if cross_only_lambda is not None:
             settings['cross_only_lambda'] = cross_only_lambda
-        rng = check_random_state(random_state)
-        V = torch.as_tensor(self.coef_, device=self.device, dtype=self.dtype)
-        n_lags = 2 * self.T_fit
-
-        def pi(estimate):
-            return estimate.window(n_lags).predictive_information(
-                V, block_toeplitz=self.block_toeplitz).item()
+        use_fitted_covariance = X is None and settings == self._covariance_settings
+        if use_fitted_covariance and null_correction is None:
+            return pi(self.covariance_)
 
         data = self._training_data if X is None else X
-        use_fitted_covariance = X is None and settings == self._covariance_settings
+        if data is None:
+            raise ValueError('Pass X to score() to re-estimate covariance or compute a null correction.')
+        if (settings['covariance_mask'] is None
+                or (settings['covariance_mask'] == 'cross_only' and settings['cross_only_lambda'] is None)):
+            raise ValueError('Specify covariance_mask and, for cross_only, cross_only_lambda when scoring samples.')
+        rng = check_random_state(random_state)
         value = pi(self.covariance_ if use_fitted_covariance
-                   else self._estimate(data, self.T, rng, **settings))
+                   else self._estimate(data, self.T_cov_, rng, **settings))
         if null_correction is None:
             return value
 
-        segmented = isinstance(data, list) or data.ndim == 3
-        if segmented:
-            boundaries = np.cumsum([len(trial) for trial in data])[:-1]
-            data = np.concatenate(data)
-        nulls = []
-        for _ in range(n_nulls):
-            shuffled = (data[rng.permutation(len(data))] if null_correction == 'shuffle'
-                        else np.column_stack([rng.permutation(column) for column in data.T]))
-            if segmented:
-                shuffled = np.split(shuffled, boundaries)
-            nulls.append(pi(self._estimate(shuffled, self.T, rng, **settings)))
-        return value - float(np.mean(nulls))
+        seed = (int(random_state) if isinstance(random_state, (int, np.integer))
+                else rng.randint(2 ** 32, dtype=np.uint32))
 
-    def cross_validate(self, X, cv=5, *, mode='continuous', null_correction=None,
-                       n_nulls=100, random_state=None, **fit_params):
-        """Return arrays of train and held-out PI from independent fold fits.
+        def estimate(shuffled):
+            return self._estimate(shuffled, self.T_cov_, check_random_state(seed), **settings)
 
-        ``cv`` accepts a fold count, splitter, or iterable of (train, test) indices.
-        Indices select time bins in ``'continuous'`` mode and whole trials in ``'trial'``
-        mode. Continuous subsets are treated as single series in time order, so lag
-        windows can bridge gaps. Trialized lag windows stay within each trial.
-        """
-        if mode == 'continuous' and isinstance(X, np.ndarray) and X.ndim == 2:
-            def select(indices):
-                return X[indices]
-        elif mode == 'trial' and (isinstance(X, list) or X.ndim == 3):
-            def select(indices):
-                return [X[i] for i in indices]
-        else:
-            raise ValueError('Use continuous mode for a 2D array or trial mode for separate trials.')
-
-        if isinstance(cv, (int, np.integer)):
-            cv = KFold(n_splits=cv)
-        splits = cv.split(X) if hasattr(cv, 'split') else cv
-        train_pi, held_out_pi = [], []
-        fit_rng = deepcopy(self.rng)
-        score_rng = check_random_state(random_state)
-        for train, test in splits:
-            train, test = np.asarray(train), np.asarray(test)
-            if any(idx.ndim != 1 or idx.dtype.kind not in 'iu' or idx.size == 0
-                   or idx.min() < 0 or idx.max() >= len(X) or len(np.unique(idx)) != len(idx)
-                   for idx in (train, test)) or np.intersect1d(train, test).size:
-                raise ValueError('Fold indices must be unique, in range, and disjoint.')
-            training, held_out = select(np.sort(train)), select(np.sort(test))
-            model = copy(self)
-            model.rng = fit_rng
-            model.fit(training, **fit_params)
-            options = dict(null_correction=null_correction, n_nulls=n_nulls, random_state=score_rng)
-            train_pi.append(model.score(**options))
-            held_out_pi.append(model.score(held_out, **options))
-        if not train_pi:
-            raise ValueError('cv must provide at least one split.')
-        return dict(train_pi=np.asarray(train_pi), held_out_pi=np.asarray(held_out_pi))
+        nulls = null_covariances(data, estimate, null=null_correction, seed=seed, draw_indices=range(n_nulls))
+        return value - sum(pi(estimate) for _, estimate in nulls) / n_nulls
 
 
 def make_cepts2(X, T_pi):
@@ -486,12 +482,7 @@ class DynamicalComponentsAnalysisFFT(object):
         self.device = device
         self.dtype = dtype
         self.cross_covs = None
-        if rng_or_seed is None:
-            self.rng = np.random
-        elif isinstance(rng_or_seed, np.random.RandomState):
-            self.rng = rng_or_seed
-        else:
-            self.rng = np.random.RandomState(rng_or_seed)
+        self.rng = check_random_state(rng_or_seed)
 
     def fit(self, X, d=None, T=None, n_init=None):
         self.mean_ = X.mean(axis=0, keepdims=True)
@@ -514,22 +505,7 @@ class DynamicalComponentsAnalysisFFT(object):
             raise ValueError('DCAFFT is only defined for d=1.')
 
         N = X.shape[1]
-        if type(self.init) == str:
-            if self.init == "random":
-                V_init = self.rng.normal(0, 1, (N, d))
-            elif self.init == "random_ortho":
-                V_init = scipy.stats.ortho_group.rvs(N, random_state=self.rng)[:, :d]
-            elif self.init == "uniform":
-                V_init = np.ones((N, d)) / np.sqrt(N)
-                V_init = V_init + self.rng.normal(0, 1e-3, V_init.shape)
-            else:
-                raise ValueError
-        else:
-            raise ValueError
-        V_init /= np.linalg.norm(V_init, axis=0, keepdims=True)
-
-        v = torch.tensor(V_init, requires_grad=True,
-                         device=self.device, dtype=self.dtype)
+        V_init = init_coef(N, d, self.rng, self.init)
 
         Xt = X
         if not isinstance(Xt, torch.Tensor):

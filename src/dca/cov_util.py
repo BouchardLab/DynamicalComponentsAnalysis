@@ -1,17 +1,12 @@
-import logging
 import numpy as np
 import scipy as sp
-import collections
 import torch
-import functools
+from functools import lru_cache
 from typing import NamedTuple, Optional, Tuple, Union
 from numpy.lib.stride_tricks import as_strided
 
 from sklearn.utils.extmath import randomized_svd
 from sklearn.utils import check_random_state
-
-
-logging.basicConfig()
 
 
 def form_lag_matrix(X, T, stride=1, stride_tricks=True, rng=None, writeable=False):
@@ -427,6 +422,35 @@ def estimate_covariance(X, T, *, mean=None, chunks=None, stride=1, rng=None,
     else:
         raise ValueError('Unknown spectrum_repair: {!r}'.format(spectrum_repair))
     return CovarianceEstimate(lags, factor, kron_params)
+
+
+def null_covariances(X, estimator, *, null, seed, draw_indices):
+    """Yield (draw_index, estimate) for separately seeded null draws of one split.
+
+    X is an array of time by feature, an array of equal-length trials, or a
+    list of trial arrays. The estimator takes a surrogate in the same layout.
+    The shuffle presets permute bins across the split and restore its trial
+    boundaries before estimating lags. 'shuffle' uses one permutation for
+    all features and 'feature_shuffle' uses an independent one per feature.
+    A custom null takes (X, rng) and returns a surrogate of the same layout.
+    Each draw uses a NumPy Generator seeded with (seed, draw_index).
+    """
+    if not callable(null) and null not in ('shuffle', 'feature_shuffle'):
+        raise ValueError("null must be 'shuffle', 'feature_shuffle', or a callable.")
+    if callable(null):
+        draw = lambda rng: null(X, rng)
+    else:
+        ragged = isinstance(X, list)
+        flat = np.concatenate(X) if ragged else X.reshape(-1, X.shape[-1])
+        boundaries = np.cumsum([len(trial) for trial in X])[:-1] if ragged else None
+
+        def draw(rng):
+            sample = (flat[rng.permutation(len(flat))] if null == 'shuffle'
+                      else np.column_stack([rng.permutation(feature) for feature in flat.T]))
+            return np.split(sample, boundaries) if ragged else sample.reshape(X.shape)
+
+    for j in draw_indices:
+        yield j, estimator(draw(np.random.default_rng([seed, j])))
 
 
 def calc_cross_cov_mats_from_cov(cov, T, N):
@@ -923,40 +947,7 @@ def block_toeplitz_covariance(X, S_X, T, max_iter=100, tol=1e-6):
 """
 
 
-class memoized(object):
-    """Decorator for memoization.
-    From: https://wiki.python.org/moin/PythonDecoratorLibrary.
-
-    Caches a function's return value each time it is called.
-    If called later with the same arguments, the cached value is returned
-    (not reevaluated).
-    """
-    def __init__(self, func):
-        self.func = func
-        self.cache = {}
-
-    def __call__(self, *args):
-        if not isinstance(args, collections.abc.Hashable):
-            # uncacheable. a list, for instance.
-            # better to not cache than blow up.
-            return self.func(*args)
-        if args in self.cache:
-            return self.cache[args]
-        else:
-            value = self.func(*args)
-            self.cache[args] = value
-            return value
-
-    def __repr__(self):
-        # Return the function's docstring.
-        return self.func.__doc__
-
-    def __get__(self, obj, objtype):
-        # Support instance methods.
-        return functools.partial(self.__call__, obj)
-
-
-@memoized
+@lru_cache(maxsize=None)
 def pv_permutation(T, N):
     A = np.arange((T * N)**2, dtype=int).reshape((T * N, T * N))
     A_perm = np.zeros((T**2, N**2), dtype=int)
@@ -1000,14 +991,6 @@ def toeplitz_reg(cov, T, N, r):
     U, s, Vt = randomized_svd(to_svd, n_components=r + 1, n_iter=40, random_state=42)
     trunc_svd = U[:, :-1].dot(np.diag(s[:-1] - s[-1])).dot(Vt[:-1, :])
     cov_reg = pv_rearrange_inv(P.T.dot(trunc_svd), T, N)
-    return cov_reg
-
-
-def non_toeplitz_reg(cov, T, N, r):
-    R_C = pv_rearrange(cov, T, N)
-    U, s, Vt = randomized_svd(R_C, n_components=r + 1, n_iter=40, random_state=42)
-    trunc_svd = U[:, :-1].dot(np.diag(s[:-1] - s[-1])).dot(Vt[:-1, :])
-    cov_reg = pv_rearrange_inv(trunc_svd, T, N)
     return cov_reg
 
 

@@ -330,6 +330,53 @@ def estimate_covariance(X, T, *, mean=None, chunks=None, stride=1, rng=None,
     Returns a :class:`CovarianceEstimate`. The default ``'clip_spectrum'`` can
     yield a non-Toeplitz result. Use ``.to_dense()`` for the full covariance or
     ``.to_dense(proj)`` to materialize it in a projected space.
+
+    Parameters
+    ----------
+    X : ndarray or list of ndarrays
+        A (time, features) series, or separate trials as a list of 2-D arrays or
+        a 3-D array. Lag windows stay within each trial.
+    T : int
+        Full window length in bins. Every series must be longer than ``T``.
+    mean : ndarray, shape (1, N), optional
+        Mean subtracted from every bin. Default is the pooled feature mean.
+    chunks : int, optional
+        Average covariances over this many chunks of each series to save memory.
+        Not available with regularization.
+    stride : int or float
+        Stride between lagged samples, or a fraction in (0, 1) of samples to
+        select at random.
+    rng : numpy.random.RandomState, optional
+        Random state for a fractional stride.
+    regularization : None or 'kron'
+        Kronecker (rank, taper, shrinkage) regularization of the window covariance.
+    reg_ops : dict, optional
+        Regularization options. ``num_folds`` sets the cross-validation folds
+        used to tune ``kron_params`` (default 5).
+    stride_tricks : bool
+        Form lag windows as strided views rather than copies.
+    method : {'toeplitzify', 'ML'}
+        Average lag blocks ('toeplitzify') or fit a maximum likelihood block-Toeplitz
+        covariance ('ML'). Only used without regularization.
+    kron_params : tuple of (int, float, float), optional
+        Fitted ``(rank, taper, shrinkage)`` to reuse instead of tuning on ``X``.
+    covariance_mask : {'none', 'emergence', 'cross_only'}
+        Keep the full lag blocks, keep only each feature's own autocovariance, or
+        replace lagged autocovariance with the part other features predict.
+    cross_only_lambda : float
+        Ridge scale for the ``'cross_only'`` mask, relative to the mean spectral
+        power at each frequency.
+    spectrum_repair : {'clip_spectrum', 'clip_spectrum_and_toeplitz', 'offset_spectrum'}
+        How to make the window covariance positive definite.
+    clip_floor : float or callable
+        Positive eigenvalue floor, or a function of the lag-zero covariance that
+        returns one.
+
+    Returns
+    -------
+    estimate : CovarianceEstimate
+        Lag blocks of shape (T, N, N), an optional low-rank correction, and the
+        Kronecker parameters used.
     """
     reg_ops = {} if reg_ops is None else reg_ops
     if chunks is not None and regularization is not None:
@@ -434,6 +481,27 @@ def null_covariances(X, estimator, *, null, seed, draw_indices):
     all features and 'feature_shuffle' uses an independent one per feature.
     A custom null takes (X, rng) and returns a surrogate of the same layout.
     Each draw uses a NumPy Generator seeded with (seed, draw_index).
+
+    Parameters
+    ----------
+    X : ndarray or list of ndarrays
+        The split's samples: a (time, features) series, a 3-D array of trials, or
+        a list of 2-D trials.
+    estimator : callable
+        Maps a surrogate, in the layout of ``X``, to a covariance estimate.
+    null : {'shuffle', 'feature_shuffle'} or callable
+        A preset, or ``null(X, rng)`` returning a surrogate of the same layout.
+    seed : int
+        Base seed of the null stream.
+    draw_indices : iterable of int
+        The draws to produce, in the order to yield them.
+
+    Yields
+    ------
+    draw_index : int
+        The index of the draw.
+    estimate
+        ``estimator`` applied to that draw's surrogate.
     """
     if not callable(null) and null not in ('shuffle', 'feature_shuffle'):
         raise ValueError("null must be 'shuffle', 'feature_shuffle', or a callable.")
@@ -786,7 +854,17 @@ class CovarianceEstimate(NamedTuple):
     kron_params: Optional[Tuple[int, float, float]] = None
 
     def window(self, T):
-        """Restrict the estimate to the leading ``T`` time bins."""
+        """Restrict the estimate to the leading ``T`` time bins.
+
+        Parameters
+        ----------
+        T : int
+            Window length, between 1 and the estimated window length.
+
+        Returns
+        -------
+        estimate : CovarianceEstimate
+        """
         if not 1 <= T <= len(self.lag_blocks):
             raise ValueError('T must be between 1 and the estimated window length.')
         factor = None if self.clip_factor is None else self.clip_factor[:T]
@@ -800,7 +878,18 @@ class CovarianceEstimate(NamedTuple):
         return np.asarray(proj)
 
     def to_dense(self, proj=None):
-        """Materialize the exact covariance, optionally after feature projection."""
+        """Materialize the exact covariance, optionally after feature projection.
+
+        Parameters
+        ----------
+        proj : ndarray or torch.Tensor, shape (N, d), optional
+            Feature projection applied to every time bin.
+
+        Returns
+        -------
+        cov : ndarray or torch.Tensor, shape (T * N, T * N) or (T * d, T * d)
+            The window covariance, including any low-rank correction.
+        """
         proj = self._projection(proj)
         lags = self.lag_blocks
         if proj is not None:
@@ -813,7 +902,21 @@ class CovarianceEstimate(NamedTuple):
         return cov + factor @ factor.T
 
     def predictive_information(self, proj=None, *, block_toeplitz=False):
-        """Compute Gaussian predictive information between the two window halves."""
+        """Compute Gaussian predictive information between the two window halves.
+
+        Parameters
+        ----------
+        proj : ndarray or torch.Tensor, shape (N, d), optional
+            Feature projection. Default is all features.
+        block_toeplitz : bool
+            Use the block-Toeplitz log determinant algorithm. Ignored when the
+            estimate has a low-rank correction.
+
+        Returns
+        -------
+        PI : float or torch.Tensor
+            Predictive information in nats.
+        """
         if len(self.lag_blocks) % 2:
             raise ValueError('Predictive information requires an even window length.')
         if self.clip_factor is not None:

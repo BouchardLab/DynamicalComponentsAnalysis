@@ -17,7 +17,21 @@ logging.basicConfig()
 
 
 def ortho_reg_fn(ortho_lambda, *Vs):
-    """Penalize departures from orthonormal columns in the projection matrices."""
+    """Penalize departures from orthonormal columns in the projection matrices.
+
+    Parameters
+    ----------
+    ortho_lambda : float
+        Regularization hyperparameter.
+    Vs : np.ndarrays or torch.Tensors, shape (N, d)
+        Matrices whose columns are basis vectors.
+
+    Returns
+    -------
+    penalty : float or torch.Tensor
+        ``ortho_lambda`` times the summed squared deviation of each ``V.T @ V``
+        from the identity.
+    """
     penalty = 0
     for V in Vs:
         if isinstance(V, torch.Tensor):
@@ -30,7 +44,15 @@ def ortho_reg_fn(ortho_lambda, *Vs):
 
 
 class ObjectiveWrapper:
-    """Share loss and gradient computations for ioDCA optimizers."""
+    """Share loss and gradient computations for ioDCA optimizers.
+
+    Parameters
+    ----------
+    f_params : callable
+        Function of the flattened parameters (and any further arguments) that
+        returns ``(loss, params_torch)``, the loss tensor and the parameter tensor
+        it was computed from.
+    """
 
     def __init__(self, f_params):
         self.common_computations = None
@@ -41,6 +63,15 @@ class ObjectiveWrapper:
         self.n_c = 0
 
     def core_computations(self, *args, **kwargs):
+        """Compute the loss and parameter tensor, reusing them for repeated parameters.
+
+        Parameters
+        ----------
+        args
+            The flattened parameters, then any other arguments that ``f_params`` needs.
+        kwargs
+            Keyword arguments for ``f_params``.
+        """
         params = args[0]
         if not np.array_equal(params, self.params):
             self.n_c += 1
@@ -49,11 +80,25 @@ class ObjectiveWrapper:
         return self.common_computations
 
     def func(self, *args):
+        """Calculate and return the loss.
+
+        Parameters
+        ----------
+        args
+            The flattened parameters, then any other arguments that ``f_params`` needs.
+        """
         self.n_f += 1
         loss, _ = self.core_computations(*args)
         return loss.detach().cpu().numpy().astype(float)
 
     def grad(self, *args):
+        """Calculate and return the gradient of the loss.
+
+        Parameters
+        ----------
+        args
+            The flattened parameters, then any other arguments that ``f_params`` needs.
+        """
         self.n_g += 1
         loss, params_torch = self.core_computations(*args)
         loss.backward(retain_graph=True)
@@ -212,6 +257,18 @@ class SingleProjectionComponentsAnalysis(BaseComponentsAnalysis):
 
         By default, use the estimator's dimension and number of restarts and
         the window used to estimate the covariance.
+
+        Parameters
+        ----------
+        d : int, optional
+            Dimensionality of the projection. Default is ``self.d``.
+        T : int, optional
+            PI half-window. It must not exceed the window the covariance was
+            estimated for. Default is that window.
+        n_init : int, optional
+            Number of random restarts. Default is ``self.n_init``.
+        kwargs
+            Passed to ``_fit_projection`` for each restart.
         """
         n_init = self.n_init if n_init is None else n_init
         if (isinstance(n_init, (bool, np.bool_))
@@ -236,13 +293,40 @@ class SingleProjectionComponentsAnalysis(BaseComponentsAnalysis):
         return coefs[np.argmax(scores)]
 
     def fit(self, X, d=None, T=None, n_init=None, *args, **kwargs):
-        """Estimate covariance from samples, then fit a projection."""
+        """Estimate covariance from samples, then fit a projection.
+
+        Parameters
+        ----------
+        X : ndarray or list of ndarrays
+            A (time, features) series, or separate trials as a list of 2-D arrays
+            or a 3-D array.
+        d : int, optional
+            Dimensionality of the projection. Default is ``self.d``.
+        T : int, optional
+            PI half-window. Default is ``self.T``.
+        n_init : int, optional
+            Number of random restarts. Default is ``self.n_init``.
+        args, kwargs
+            Passed to ``estimate_data_statistics``.
+        """
         self.estimate_data_statistics(X, T=T, *args, **kwargs)
         self.fit_projection(d=d, n_init=n_init)
         return self
 
     def transform(self, X):
-        """Center samples using the training mean and project onto the fitted basis."""
+        """Center samples using the training mean and project onto the fitted basis.
+
+        Parameters
+        ----------
+        X : ndarray or list of ndarrays
+            Samples with the training features in the last axis: a 2-D series,
+            a 3-D array of trials, or a list of 2-D trials.
+
+        Returns
+        -------
+        Y : ndarray or list of ndarrays
+            The projected samples, in the layout of ``X``, with ``d`` features.
+        """
         if self.coef_ is None:
             raise ValueError('Fit a projection before transforming data.')
         if self.mean_ is None:
@@ -252,6 +336,19 @@ class SingleProjectionComponentsAnalysis(BaseComponentsAnalysis):
         return (X - self.mean_).dot(self.coef_)
 
     def fit_transform(self, X, d=None, T=None, n_init=None, *args, **kwargs):
-        """Fit a projection and apply it to the training samples."""
+        """Fit a projection and apply it to the training samples.
+
+        Parameters
+        ----------
+        X : ndarray or list of ndarrays
+            Training samples, as for ``fit``.
+        d, T, n_init, args, kwargs
+            As for ``fit``.
+
+        Returns
+        -------
+        Y : ndarray or list of ndarrays
+            ``transform(X)`` after fitting.
+        """
         self.fit(X, d=d, T=T, n_init=n_init, *args, **kwargs)
         return self.transform(X)

@@ -4,44 +4,37 @@ Temporary review note. Remove this file before merging into `main`.
 
 - **Positive semidefinite covariance.** The estimated window covariance can have negative eigenvalues. The default `spectrum_repair="clip_spectrum"` replaces every eigenvalue below `clip_floor`, including negative ones, with the floor. This makes the matrix positive semidefinite (in fact, positive definite with a positive floor). `"clip_spectrum_and_toeplitz"` also enforces block-Toeplitz structure, and `"offset_spectrum"` raises all eigenvalues by the same amount when needed. `clip_floor` defaults to `1e-6` and can be a function of the lag-zero covariance.
 - **Covariance masks.** Use `covariance_mask="none"` for the full population. Use `"emergence"` to fit DCA using only individual-unit statistics, keeping each unit's autocovariance and removing cross-unit entries at every lag. Use `"cross_only"` to focus the fit on shared population dynamics, keeping cross-unit entries and retaining only the part of each unit's nonzero-lag autocovariance that other units can predict (see below). Masks run before eigenvalue flooring, and scoring inherits the fit settings unless overridden.
-- **Shuffle correction.** Shuffling destroys the original time order, so any PI measured on the shuffled data estimates finite-sample bias at the fixed projection. Choose `null_correction="shuffle"` (permute time bins jointly) or `"feature_shuffle"` (permute each feature independently) in `.score()` or `.cross_validate()`. The reported corrected PI is raw PI minus mean shuffled PI (`n_nulls=100` by default).
-- **Folds.** `.cross_validate(X, cv=5)` fits once per training split and returns arrays of `train_pi` and `held_out_pi`. Use `mode="trial"` for whole trials or pass a splitter or explicit index pairs as `cv`. Continuous splits join selected bins in time order. Trial windows stay within each trial. With `regularization="kron"`, training-fold settings are reused for held-out scores and nulls.
-- **Initializations.** `n_init=1` by default. With multiple starts, `init_aggregation="best"` keeps the highest-PI fit and `"projector_mean"` averages the subspace projectors.
-- **Inspecting covariance.** `estimate_covariance(X, T=10)` uses a 10-bin joint window, equivalent to `DCA(T=5)` below. Use `.to_dense()` on its result or on `model.covariance_` after fitting. `model.cross_covs` is an alias for `model.covariance_.lag_blocks`.
+- **Shuffle correction.** Shuffling destroys the original time order, so any PI measured on the shuffled data estimates finite-sample bias at the fixed projection. Choose `null_correction="shuffle"` (permute time bins jointly) or `"feature_shuffle"` (permute each feature independently) in `.score()`. The reported corrected PI is raw PI minus mean shuffled PI (`n_nulls=100` by default).
+- **Folds.** Supply the training rows to `fit()` and the held-out rows to `score()`. A 2-D input represents a continuous series in the supplied order. A list of independent trials keeps lag windows within each trial. With `regularization="kron"`, training-fold settings are reused for held-out scores and nulls.
+- **Initializations.** `n_init=1` by default. `restarts_` records each projection and its training PI in draw order. With multiple starts, `init_aggregation="best"` selects the highest-PI fit for `coef_` and `"projector_mean"` averages the subspace projectors.
+- **Inspecting and reusing covariance.** `estimate_covariance(X, T=10)` uses a 10-bin joint window, equivalent to `DCA(T=5)` below. Use `.to_dense()` on its result or on `model.covariance_` after fitting. To fit from an existing estimate, use `DCA(d=3, T=5, covariance="precomputed").fit(estimate)`. The estimate must be a `CovarianceEstimate` with at least `2 * T` lag blocks. Pass `mean` to `fit` when you also need to center and project samples with `transform()`. Pass a held-out `CovarianceEstimate` to `score()` to evaluate the projection directly on that covariance.
 
 ## Estimate shuffle bias on training and held-out folds
 
-`cross_validate()` shuffles and scores each partition separately using the projection fitted on that fold's training data. One call gives both corrected scores. To recover the mean shuffled PI itself, subtract the corrected scores from raw scores using the same folds and fit settings. Use the held-out score to assess generalization, since the shuffle correction estimates scoring bias at a fixed projection.
+Score each partition separately using the projection fitted on that fold's training data. To recover the mean shuffled PI itself, subtract the corrected scores from raw scores. Use the held-out score to assess generalization, since the shuffle correction estimates scoring bias at a fixed projection.
 
 ```python
 from dca import DynamicalComponentsAnalysis as DCA
+from sklearn.model_selection import KFold
 
 # X is shaped (time_bins, features).
-model = DCA(d=3, T=5, rng_or_seed=0)
-raw = model.cross_validate(X, cv=5)
-corrected = model.cross_validate(
-    X, cv=5, null_correction="shuffle", n_nulls=100, random_state=0
-)
-
-# Each array contains one estimate per fold, in nats.
-train_bias = raw["train_pi"] - corrected["train_pi"]
-held_out_bias = raw["held_out_pi"] - corrected["held_out_pi"]
-
-print("Mean train PI (raw, bias, corrected):",
-      raw["train_pi"].mean(), train_bias.mean(), corrected["train_pi"].mean())
-print("Mean held-out PI (raw, bias, corrected):",
-      raw["held_out_pi"].mean(), held_out_bias.mean(), corrected["held_out_pi"].mean())
+for train_idx, test_idx in KFold(n_splits=5).split(X):
+    model = DCA(d=3, T=5, rng_or_seed=0).fit(X[train_idx])
+    options = dict(null_correction="shuffle", n_nulls=100, random_state=0)
+    train, test = model.score(), model.score(X[test_idx])
+    train_corrected = model.score(**options)
+    test_corrected = model.score(X[test_idx], **options)
+    print("Train PI and bias", train, train - train_corrected)
+    print("Held-out PI and bias", test, test - test_corrected)
 ```
-
-Both calls fit the folds anew. Using the same seeded model and fold count gives the same projections in this example.
 
 ## Get the projection and covariance from each fold
 
-`cross_validate()` returns the PI scores. To keep the fitted projections and training covariance estimates too, call `.fit()` yourself inside the fold loop. This example fits with `"cross_only"`. Swap in `"emergence"` to ask how much temporal structure DCA can capture from individual-unit statistics alone.
+Keep each fitted model's projection and covariance inside the fold loop. This example fits with `"cross_only"`. Swap in `"emergence"` to ask how much temporal structure DCA can capture from individual-unit statistics alone.
 
 ```python
-from sklearn.model_selection import KFold
 from dca import DynamicalComponentsAnalysis as DCA, estimate_covariance
+from sklearn.model_selection import KFold
 
 mask = "cross_only"
 fold_fits = []

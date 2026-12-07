@@ -180,6 +180,36 @@ class DynamicalComponentsAnalysis(SingleProjectionComponentsAnalysis, BaseEstima
         ``cross_only_lambda`` scales the ridge by mean spectral power at each frequency
         to stabilize prediction from correlated features.
         Supply ``mean`` in precomputed mode when transform() should center samples.
+
+        Parameters
+        ----------
+        X : ndarray, list of ndarrays, or CovarianceEstimate
+            With ``covariance=None``: a (time, features) series, or separate trials
+            as a list of 2-D arrays or a 3-D array. Lag windows stay within each
+            trial. With ``covariance='precomputed'``: a CovarianceEstimate with at
+            least ``2 * T`` lag blocks.
+        y : None
+            Ignored. Present for scikit-learn compatibility.
+        d : int, optional
+            Dimensionality of the projection. Default is ``self.d``.
+        T : int, optional
+            PI half-window. Default is ``self.T``.
+        n_init : int, optional
+            Number of random restarts. Default is ``self.n_init``.
+        regularization : None or 'kron', optional
+            Sample input only. Covariance regularization.
+        reg_ops : dict, optional
+            Sample input only. Options for the regularization, such as ``num_folds``.
+        covariance_mask : {'none', 'emergence', 'cross_only'}, optional
+            Sample input only. Default is ``'none'``.
+        cross_only_lambda : float, optional
+            Sample input only. Ridge scale for the ``'cross_only'`` mask. Default is 0.1.
+        mean : array-like, shape (N,) or (1, N), optional
+            Precomputed input only. Training mean used by ``transform``.
+
+        Returns
+        -------
+        self : DynamicalComponentsAnalysis
         """
         if self.covariance == 'precomputed':
             if not isinstance(X, CovarianceEstimate):
@@ -204,7 +234,22 @@ class DynamicalComponentsAnalysis(SingleProjectionComponentsAnalysis, BaseEstima
         return self
 
     def fit_transform(self, X, y=None, **fit_params):
-        """Fit on samples and project them after subtracting their training mean."""
+        """Fit on samples and project them after subtracting their training mean.
+
+        Parameters
+        ----------
+        X : ndarray or list of ndarrays
+            Training samples, as for ``fit`` with ``covariance=None``.
+        y : None
+            Ignored. Present for scikit-learn compatibility.
+        fit_params
+            Keyword arguments for ``fit``.
+
+        Returns
+        -------
+        Y : ndarray or list of ndarrays
+            The projected samples, in the layout of ``X``.
+        """
         if self.covariance == 'precomputed':
             raise ValueError('Use fit(estimate) and transform(samples) in precomputed mode.')
         return self.fit(X, y, **fit_params).transform(X)
@@ -214,7 +259,28 @@ class DynamicalComponentsAnalysis(SingleProjectionComponentsAnalysis, BaseEstima
 
     def estimate_data_statistics(self, X, T=None, regularization=None, reg_ops=None, *,
                                  covariance_mask='none', cross_only_lambda=0.1):
-        """Estimate and store window covariance from samples or independent trials."""
+        """Estimate and store window covariance from samples or independent trials.
+
+        Parameters
+        ----------
+        X : ndarray or list of ndarrays
+            A (time, features) series, or separate trials as a list of 2-D arrays
+            or a 3-D array.
+        T : int, optional
+            PI half-window. The estimate covers ``2 * T`` bins. Default is ``self.T``.
+        regularization : None or 'kron'
+            Covariance regularization.
+        reg_ops : dict, optional
+            Options for the regularization, such as ``num_folds``.
+        covariance_mask : {'none', 'emergence', 'cross_only'}
+            Mask applied to the lag blocks before spectrum repair.
+        cross_only_lambda : float
+            Ridge scale for the ``'cross_only'`` mask.
+
+        Returns
+        -------
+        self : DynamicalComponentsAnalysis
+        """
         T = self.T if T is None else T
         if isinstance(T, (bool, np.bool_)) or not isinstance(T, (int, np.integer)) or T < 1:
             raise ValueError('T must be a positive integer.')
@@ -292,6 +358,25 @@ class DynamicalComponentsAnalysis(SingleProjectionComponentsAnalysis, BaseEstima
                                                                len(projector) - 1))[1]
 
     def _fit_projection(self, d=None, T=None, record_V=False):
+        """Fit one projection from one random initialization.
+
+        Parameters
+        ----------
+        d : int, optional
+            Dimensionality of the projection. Default is ``self.d``.
+        T : int, optional
+            PI half-window, at most the window the covariance was estimated for.
+            Default is that window.
+        record_V : bool
+            If True, save a copy of V at each optimization step in ``self.V_seq``.
+
+        Returns
+        -------
+        V : ndarray, shape (N, d)
+            Orthonormal projection.
+        pi : float
+            Its training PI in nats.
+        """
         if self.covariance_ is None:
             raise ValueError('Call estimate_data_statistics() or fit() first.')
         d = self.d if d is None else d
@@ -357,6 +442,31 @@ class DynamicalComponentsAnalysis(SingleProjectionComponentsAnalysis, BaseEstima
         Pass a CovarianceEstimate to score the projection directly. After fitting
         a precomputed covariance, supply samples and covariance_mask to re-estimate
         covariance from samples. The cross_only mask also requires cross_only_lambda.
+
+        Parameters
+        ----------
+        X : None, ndarray, list of ndarrays, or CovarianceEstimate
+            None scores on the training covariance (or, with a null correction,
+            the training samples). Samples are re-estimated with the fitted
+            covariance settings. A CovarianceEstimate is scored directly.
+        y : None
+            Ignored. Present for scikit-learn compatibility.
+        covariance_mask : {'none', 'emergence', 'cross_only'}, optional
+            Overrides the fitted mask when estimating covariance from samples.
+        cross_only_lambda : float, optional
+            Overrides the fitted ridge scale for the ``'cross_only'`` mask.
+        null_correction : None, 'shuffle', 'feature_shuffle', or callable
+            Subtract the mean PI of null surrogates of the scored samples.
+        n_nulls : int
+            Number of null draws. Default is 100.
+        random_state : None, int, or numpy.random.RandomState
+            Seed for re-estimation and the null draws. Draw j is seeded from
+            ``(seed, j)``, as in ``null_covariances``.
+
+        Returns
+        -------
+        score : float
+            PI in nats, minus the mean null PI when ``null_correction`` is set.
         """
         if self.coef_ is None:
             raise ValueError('Fit a projection before scoring.')
